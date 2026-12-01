@@ -52,7 +52,7 @@ limited.
 
 ## Assistant tools
 
-The hub's voice assistant can use two tools, in every mode (guest, dashboard, owner):
+The hub's voice assistant can use two tools, for both roles (guest and admin):
 
 | Tool | |
 |---|---|
