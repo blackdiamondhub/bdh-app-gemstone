@@ -1760,7 +1760,7 @@ class ScheduleTests(Fresh, TestCase):
 # ---------------------------------------------------------------- assistant tools
 
 from bdh_sdk import ALL_MODES  # noqa: E402
-from bdh_sdk.plugins import GUEST, OWNER  # noqa: E402
+from bdh_sdk.plugins import ADMIN, GUEST  # noqa: E402
 from bdh_sdk.tools import ToolError  # noqa: E402
 
 from gemstone import assistant, matching  # noqa: E402
@@ -1874,9 +1874,12 @@ class AssistantTests(Fresh, TestCase):
         self.assertFalse(self.fake.states["house"]["onState"] or self.fake.states["tub"]["onState"])
         self.assertIsNone(service.until())
         self.assertEqual(self.run_tool("set_lights", on=False, zone="house"), "The House lights are already off.")
-        self.run_tool("set_lights", on=True, mode=OWNER)
-        self.assertIsNone(service.until())  # owners aren't limited
+        self.run_tool("set_lights", on=True, mode=ADMIN)
+        self.assertIsNone(service.until())  # admins aren't limited
         self.assertEqual(service.activity()[0]["by"], "admin")
+        self.run_tool("set_lights", on=False)
+        self.run_tool("set_lights", on=True, mode="owner")  # a hub before SDK 0.57
+        self.assertIsNone(service.until())
 
     def test_pattern_by_theme(self):
         text = self.run_tool("set_lights", pattern="christmas")

@@ -2,8 +2,8 @@
 to a pattern or a colour, brighter or dimmer.
 
 Guests can do the same from the Tonight page, so the tools are offered in
-every mode. Like the page, a guest who turns the lights on has them go off by
-10 PM; owner sessions aren't limited. Patterns are played, never created,
+both roles (guest and admin). Like the page, a guest who turns the lights on has them go off by
+10 PM; admin sessions aren't limited. Patterns are played, never created,
 edited or deleted, and schedules and Autopilot are only reported.
 """
 import datetime as dt
@@ -11,7 +11,7 @@ import logging
 import threading
 
 from bdh_sdk import ALL_MODES
-from bdh_sdk.plugins import OWNER
+from bdh_sdk.plugins import ADMIN, normalize_mode
 from bdh_sdk.tools import Tool, ToolError
 
 from . import cloud, service, worker
@@ -247,7 +247,7 @@ def _level(args, found):
 
 
 def _set(args, mode):
-    admin = mode == OWNER
+    admin = normalize_mode(mode) == ADMIN
     total = len(_controllers())
     found = _targets(args.get("zone"))
     ids = [z["id"] for z in found]
@@ -385,7 +385,7 @@ def run_tool(tool_id, args, mode=None):
     runner = RUNNERS.get(tool_id)
     if runner is None:
         raise ToolError(f"Unknown tool {tool_id!r}")
-    token = service.actor.set("admin" if mode == OWNER else "guest")
+    token = service.actor.set("admin" if normalize_mode(mode) == ADMIN else "guest")
     try:
         return runner(args or {}, mode)
     except ToolError:
