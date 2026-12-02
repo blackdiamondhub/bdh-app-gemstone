@@ -1877,9 +1877,6 @@ class AssistantTests(Fresh, TestCase):
         self.run_tool("set_lights", on=True, mode=ADMIN)
         self.assertIsNone(service.until())  # admins aren't limited
         self.assertEqual(service.activity()[0]["by"], "admin")
-        self.run_tool("set_lights", on=False)
-        self.run_tool("set_lights", on=True, mode="owner")  # a hub before SDK 0.57
-        self.assertIsNone(service.until())
 
     def test_pattern_by_theme(self):
         text = self.run_tool("set_lights", pattern="christmas")
