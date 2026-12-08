@@ -221,6 +221,21 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .g-sw:after{content:"";position:absolute;top:4px;left:4px;width:30px;height:30px;border-radius:50%;background:#9aa6c4;transition:left .2s}
 .gs .g-lights.on .g-sw{background:#2fbf5a}
 .gs .g-lights.on .g-sw:after{left:30px;background:#fff}
+/* A change out to the lights: the switch spins until they're seen to change. */
+.gs .g-spin{display:none;width:22px;height:22px;border-radius:50%;border:3px solid #9aa6c4;border-top-color:transparent;animation:gs-spin .8s linear infinite;flex:none}
+.gs .g-lights.busy .g-spin{display:block}
+.gs .g-card .pl.busy:after{content:"";display:inline-block;width:10px;height:10px;margin-left:6px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;animation:gs-spin .8s linear infinite;vertical-align:-1px}
+@keyframes gs-spin{to{transform:rotate(360deg)}}
+/* Tonight's result pill (not a toast): pending, seen, not confirmed (amber), not sent (red). */
+.gs .t-res{display:flex;flex-direction:column;align-items:flex-start;gap:6px;margin-top:14px;text-shadow:none}
+.gs .t-res[hidden]{display:none}
+.gs .t-res b{display:inline-flex;align-items:center;gap:10px;min-height:44px;padding:0 18px;border-radius:22px;font-size:20px;font-weight:600;background:rgba(21,24,29,.88);color:var(--t)}
+.gs .t-res.busy b:before{content:"";width:18px;height:18px;border-radius:50%;border:3px solid #9aa6c4;border-top-color:transparent;animation:gs-spin .8s linear infinite}
+.gs .t-res.ok b{background:rgba(31,140,66,.92);color:#fff}
+.gs .t-res.warn b{background:#f5a524;color:#1d1400}
+.gs .t-res.err b{background:#d42a2f;color:#fff}
+.gs .t-res span{font-size:19px;color:var(--t);background:rgba(21,24,29,.88);padding:6px 12px;border-radius:10px}
+.gs .t-res span:empty{display:none}
 .gs .hero.g-pvw{box-shadow:0 0 0 4px #ffb800}
 .gs .hero.g-lv{box-shadow:0 0 0 4px #2fbf5a}
 .gs .g-card.g-pvw::after{border-color:#ffb800}
@@ -369,6 +384,12 @@ body.gs-page{background:#0B0D10;overflow:hidden}
   .gs .stat .a{font-size:13px}
   .gs .stat .b{font-size:26px}
   .gs .stat .c{font-size:15px}
+  .gs .t-res{margin-top:8px;gap:4px}
+  .gs .t-res b{min-height:34px;padding:0 12px;font-size:15px;border-radius:17px}
+  .gs .t-res span{font-size:14px;padding:4px 8px}
+  /* the pill takes the label's place; with a second line the hero grows instead of pushing the title under the chips */
+  .gs #t-hero.g-res .stat .a{display:none}
+  .gs #t-hero.g-res2{height:262px}
   .gs .gs-float{right:10px;top:10px;padding:4px}
   .gs .dev .chip-c{padding:8px 12px;font-size:15px;gap:8px}
   .gs .dev .th{display:none}

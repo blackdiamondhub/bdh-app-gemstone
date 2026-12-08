@@ -30,10 +30,21 @@ _PARTS = (apply, vendor_config, library, core)
 
 
 class _Service:
+    """Each call runs in the test's operation, or (another thread) one of its own, like a page request."""
+
     def __getattr__(self, name):
         for mod in _PARTS:
             if hasattr(mod, name):
-                return getattr(mod, name)
+                fn = getattr(mod, name)
+                if not callable(fn) or isinstance(fn, type):
+                    return fn
+
+                def run(*args, **kwargs):
+                    if cloud.active() is not None:
+                        return fn(*args, **kwargs)
+                    with cloud.operation():
+                        return fn(*args, **kwargs)
+                return run
         raise AttributeError(name)
 
 
@@ -281,6 +292,11 @@ class Fresh:
         self.addCleanup(snapshot.clear)
         worker.reset()
         self.addCleanup(worker.reset)
+        # The test runs as one operation on the saved account (a page request would); commands
+        # and polls open their own. A test that changes the account opens a new one to use it.
+        self.op = cloud.operation()
+        self.op.__enter__()
+        self.addCleanup(self.op.__exit__, None, None, None)
         self.media = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.media, True)
         media = override_settings(MEDIA_ROOT=self.media)
@@ -296,9 +312,10 @@ class CloudTests(Fresh, SimpleTestCase):
         self.assertEqual(cloud.credentials(), ("me@example.com", "pw"))
         self.assertTrue(cloud.configured())
         secrets.delete("gemstone_password", app="gemstone")
-        self.assertFalse(cloud.configured())
-        with self.assertRaises(cloud.NotConfigured):
-            service.controllers()
+        with cloud.operation():  # the next request or poll reads the settings again
+            self.assertFalse(cloud.configured())
+            with self.assertRaises(cloud.NotConfigured):
+                service.controllers()
 
     def test_reads_are_cached(self):
         service.controllers()
@@ -585,7 +602,8 @@ class WorkerTests(Fresh, TestCase):
 
     def test_cleanup_skipped_when_not_configured(self):
         secrets.delete("gemstone_password", app="gemstone")
-        self.assertIsNone(worker.run_cleanup(NOW))
+        with cloud.operation():  # the next poll reads the account again
+            self.assertIsNone(worker.run_cleanup(NOW))
 
     def test_tick_keeps_the_lights_off_tonight(self):
         self.connect("house", "tub")
@@ -1330,7 +1348,8 @@ class HomepageTests(Fresh, TestCase):
         cloud.forget()
         self.assertEqual(homepage.status().level, INFO)
         secrets.delete("gemstone_password", app="gemstone")
-        self.assertEqual(homepage.status().level, WARN)
+        with cloud.operation():  # the next request reads the account again
+            self.assertEqual(homepage.status().level, WARN)
 
 
 class PluginTests(SimpleTestCase):
@@ -1629,10 +1648,14 @@ class OptimisticUiTests(SimpleTestCase):
         return self.js[m.end():i]
 
     def test_writes_update_the_screen_before_sending(self):
-        opt = self.body("optimistic")
-        self.assertLess(opt.index("apply()"), opt.index("await "))
+        # The control shows what the user asked for (W, with a spinner and "Sending…") before the request;
+        # the hero changes only once the lights are seen to change (see the result-pill tests in commands.test.js).
+        want = self.body("sendWant")
+        first_await = want.index("await ")
+        for step in ("W = me", "showResult(Core.resultPill('accepted'))", "renderView()", "pending++"):
+            self.assertLess(want.index(step), first_await, step)
         for name in ("play", "setLights"):
-            self.assertIn("optimistic(", self.body(name), name)
+            self.assertIn("sendWant(", self.body(name), name)
         sched = self.body("setSchedule")
         self.assertLess(sched.index("pending++"), sched.index("await "))
 
@@ -1691,7 +1714,8 @@ class ScheduleTests(Fresh, TestCase):
         """What the connector's ``gemstone_timer_edit`` runs; the error text, or None."""
         patch.object(write, "_connected_ids", lambda: {"house", "tub"}).start()
         try:
-            write._timer(value)
+            with cloud.operation():  # one command, one operation
+                write._timer(value)
         except core.Invalid as exc:
             return str(exc)
         return None

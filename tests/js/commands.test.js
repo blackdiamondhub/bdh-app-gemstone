@@ -225,3 +225,98 @@ test('the waiting note sits in Tonight, not beside the views in the main row', (
   const before = main.slice(0, main.indexOf('id="v-tonight"'));
   assert.ok(!before.includes('id="gs-wait"'));
 });
+
+// ---- Tonight's result pill (UX wording; the same for guests)
+
+test('resultPill: the agreed words, and never a reason code', () => {
+  assert.deepEqual(core.resultPill('accepted'), { pill: 'Sending\u2026', line: '', tone: 'busy' });
+  assert.deepEqual(core.resultPill('dispatched'), { pill: 'Sent \u00b7 Waiting for the lights\u2026', line: '', tone: 'busy' });
+  assert.deepEqual(core.resultPill('seen', 'Playing Warm white'), { pill: 'Playing Warm white', line: '', tone: 'ok' });
+  assert.deepEqual(core.resultPill('seen', core.seenWords(false)), { pill: 'Lights off', line: '', tone: 'ok' });
+  assert.deepEqual(core.resultPill('unconfirmed'),
+    { pill: 'Not confirmed', line: 'The lights may not have changed. Check them, then try again.', tone: 'warn' });
+  assert.deepEqual(core.resultPill('notsent'), { pill: 'Not sent', line: 'Try again.', tone: 'err' });
+  for (const phase of ['accepted', 'dispatched', 'unconfirmed', 'notsent', 'connector_changed', undefined]) {
+    const r = core.resultPill(phase);
+    assert.ok(!/_/.test(r.pill + r.line), 'no reason codes on screen: ' + phase);
+  }
+  // Amber and red stay 10 s (or until the next action); pending ones until final.
+  assert.equal(core.PILL_MS.warn, 10000);
+  assert.equal(core.PILL_MS.err, 10000);
+  assert.equal(core.PILL_MS.busy, undefined);
+});
+
+test('resultPhase: seen only when every light was seen; maybe-changed beats not sent', () => {
+  assert.equal(core.resultPhase([{ ok: true }, { ok: true }]), 'seen');
+  assert.equal(core.resultPhase([{ ok: true }, { ok: false, unconfirmed: true }]), 'unconfirmed');
+  assert.equal(core.resultPhase([{ ok: false, unconfirmed: true }, { ok: false }]), 'unconfirmed');
+  assert.equal(core.resultPhase([{ ok: true }, { ok: false }]), 'notsent');
+  assert.equal(core.resultPhase([]), 'notsent');
+  assert.equal(core.pendingPhase('accepted'), 'accepted');
+  assert.equal(core.pendingPhase('dispatched'), 'dispatched');
+});
+
+test('command reports each pending state on the way to the final one', async () => {
+  const d = deps({});
+  const states = [];
+  let n = 0;
+  d.post = async (body) => ({ state: 'accepted', final: false, command_id: 'c-' + body.cid });
+  d.status = async () => (++n < 2 ? { state: 'dispatched', final: false } : { state: 'observed', final: true });
+  d.sleep = async () => {};
+  d.onState = (s) => states.push(s);
+  const res = await core.command(d, CTRLS, ['house'], 'power', false);
+  assert.deepEqual(states, ['accepted', 'dispatched']);
+  assert.equal(core.resultPhase(res.results), 'seen');
+});
+
+test('the page: the hero shows only what was seen; the switch and slider stay where they were put', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const js = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/gemstone.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '../../gemstone/templates/gemstone/index.html'), 'utf8');
+  assert.match(html, /<div class="t-res" id="t-res" role="status"/);
+  // Play and on/off say it in the pill, not a toast.
+  assert.ok(!/toast\(\[('Playing '|on \? 'Turning on ')/.test(js));
+  const send = js.slice(js.indexOf('async function sendWant'), js.indexOf('async function play('));
+  // The lights' state changes only once the hub saw it.
+  assert.match(send, /if \(phase === 'seen'\) \{\s*list\.forEach\(\(c\) => \{ c\.state =/);
+  assert.equal((send.match(/c\.state =/g) || []).length, 1);
+  // The hero reads the seen state; the switch reads the wanted one.
+  const hero = js.slice(js.indexOf('function shown('), js.indexOf('const playPattern'));
+  assert.ok(!/wantOf|W\b/.test(hero), 'the hero never shows the wanted state');
+  assert.match(js, /function renderLights\(\) \{\s*const on = wantOn\(\), busy = !!W;/);
+  // The brightness slider never moves back on its own.
+  const bright = js.slice(js.indexOf('const commitBright'), js.indexOf('// ------------------------------------------------------------ create'));
+  assert.ok(!/old\.forEach|setSlider/.test(bright));
+  // Outside the hub's page, a guest is told where to open it, without the word "hub".
+  const guest = js.match(/: '(Open Gemstone from the home screen\.)'\)/);
+  assert.ok(guest && !/hub/i.test(guest[1]));
+});
+
+test('progress never goes back from sent to sending', () => {
+  const at = core.progress();
+  assert.equal(at('accepted'), 'accepted');
+  assert.equal(at('dispatched'), 'dispatched');
+  assert.equal(at('accepted'), 'dispatched');
+});
+
+test('command posts every light before waiting on any: a slow answer holds nothing back', async () => {
+  const d = deps({});
+  const order = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  d.post = async (body) => { order.push('post ' + body.cid); return { state: 'accepted', final: false, command_id: 'c-' + body.cid }; };
+  d.status = async (id) => {
+    order.push('status ' + id);
+    if (id === 'c-house') await gate; // the first light's answer is slow
+    return { state: 'observed', final: true };
+  };
+  d.sleep = async () => {};
+  const done = core.command(d, CTRLS, ['house', 'tub'], 'power', false);
+  await new Promise((r) => setTimeout(r, 10));
+  // House's answer hasn't come yet, and the tub was posted and answered anyway.
+  assert.deepEqual(order.filter((o) => o.startsWith('post')), ['post house', 'post tub']);
+  assert.ok(order.includes('status c-tub'));
+  release();
+  const res = await done;
+  assert.deepEqual(res.results.map((r) => [r.id, r.ok]), [['house', true], ['tub', true]]);
+});

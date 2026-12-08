@@ -32,7 +32,9 @@ def _guarded(fn):
     def wrapper(request, *args, **kwargs):
         token = reads.actor.set("admin" if is_admin(request) else "guest")
         try:
-            return fn(request, *args, **kwargs)
+            # One operation per request: the account is read once, and every read uses it.
+            with reads.operation():
+                return fn(request, *args, **kwargs)
         except reads.NotConfigured:
             return _error("Gemstone isn't set up yet — an admin needs to enter the account in Settings", 409)
         except (reads.Forbidden, PermissionError) as exc:
@@ -64,6 +66,11 @@ def _controller_json(c):
 
 
 def _state(request):
+    with reads.operation():  # the account is read once for the whole page state
+        return _state_in(request)
+
+
+def _state_in(request):
     admin = is_admin(request)
     out = {"admin": admin, "configured": reads.configured(), "guest_folder": reads.GUEST_FOLDER,
            "guest_last": reads.GUEST_LAST.strftime("%H:%M"),
@@ -163,8 +170,12 @@ COMMAND_WAIT = 8.0
 def result(res):
     """A :class:`~bdh_sdk.appliances.CommandResult` and the words the page shows for it."""
     text = ap.result_text(res.state, res.reason, done="Done", waiting="Waiting for the lights",
-                          unconfirmed="Check the lights")
-    return {**res.to_dict(), "final": res.final, "text": text.to_dict()}
+                          unconfirmed="Check the lights").to_dict()
+    part = reads.partial(res.command_id) if res.command_id else None
+    if part:
+        # A schedule edit that stopped partway: say which lights changed.
+        text = dict(text, detail=part)
+    return {**res.to_dict(), "final": res.final, "text": text}
 
 
 @require_POST

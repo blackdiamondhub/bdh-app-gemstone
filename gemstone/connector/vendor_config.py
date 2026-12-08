@@ -21,7 +21,6 @@ from .core import (
     _apply_schedule,
     _categories,
     _clamp,
-    _members,
     _settings,
     _settings_json,
     _timer_data,
@@ -123,7 +122,7 @@ def _create(hg: str, cid: str, tid: str, s: dict, td) -> None:
                                   end_date=td.end_date, on_offset_minutes=td.on_offset_minutes,
                                   timer_id=tid)
         await _settled(hg, tid)(client)
-    send.write(go, invalidate=("timers",))
+    send.write(go, invalidate=("timers",), cid=cid, label=cid)
 
 
 def _update(hg: str, cid: str, timer, s: dict, td) -> None:
@@ -141,59 +140,99 @@ def _update(hg: str, cid: str, timer, s: dict, td) -> None:
         await client.update_timer(Timer(id=timer.id, name=s["name"], homegroup_id=hg, assignee_id=cid,
                                         enabled=True, timer_data=td, pattern=s["pattern"]))
         await _settled(hg, timer.id, landed)(client)
-    send.write(go, invalidate=("timers",))
+    send.write(go, invalidate=("timers",), cid=cid, label=cid)
 
 
 def _enable(hg: str, cid: str, tid: str, enabled: bool) -> None:
     async def go(client):
         await client.set_timer_enabled(cid, tid, enabled)
         await _settled(hg, tid, lambda t: t.enabled == enabled)(client)
-    send.write(go, invalidate=("timers",))
+    send.write(go, invalidate=("timers",), cid=cid, label=cid)
 
 
 def _delete(hg: str, cid: str, tid: str) -> None:
     async def go(client):
         await client.delete_timer(cid, tid)
         await client.wait_for_timer(hg, tid, present=False, timeout=TIMER_WAIT)
-    send.write(go, invalidate=("timers",))
+    send.write(go, invalidate=("timers",), cid=cid, label=cid)
+
+
+class PartlyDone(Exception):
+    """A schedule edit stopped partway: some lights changed, one may have, the rest didn't."""
+
+    def __init__(self, changed, unsure, untouched):
+        super().__init__("a schedule edit stopped partway")
+        self.changed, self.unsure, self.untouched = changed, unsure, untouched
+
+
+def _checked_members():
+    """The schedule's timers as checked before the permit (the operation's targets), never read again."""
+    targets = cloud.current().targets
+    if targets is None:
+        raise RuntimeError("a schedule edit runs with the timers it was checked against")
+    return {cid: timer for cid, timer in targets.items() if timer is not None}
+
+
+def _run_steps(steps) -> None:
+    """``[(cid, send)]`` in order. If one fails after another went out, :class:`PartlyDone` says which part."""
+    done: list[str] = []
+    for i, (cid, step) in enumerate(steps):
+        try:
+            step()
+        except Exception as exc:
+            if not done:
+                raise  # nothing went out before this one: the command's own error handling says what
+            changed = [c for c in dict.fromkeys(done) if c != cid]
+            untouched = [c for c, _ in steps[i + 1:] if c not in done and c != cid]
+            raise PartlyDone(changed, cid, list(dict.fromkeys(untouched))) from exc
+        done.append(cid)
 
 
 def save_schedule(s: dict) -> None:
-    """Write a checked schedule: one timer per light, one write at a time."""
+    """Write a checked schedule: one timer per light, one write at a time, only to the checked lights."""
     hg = homegroup_id()
-    members = _members(s["id"])[1] if s["id"] else {}
+    members = _checked_members() if s["id"] else {}
     td = _timer_data(s)
     want = (s["name"], json.dumps(td.to_api(), sort_keys=True), s["pattern"].id)
+    steps = []
     for cid, timer in members.items():
         if cid not in s["lights"]:
-            _delete(hg, cid, timer.id)
+            steps.append((cid, lambda cid=cid, timer=timer: _delete(hg, cid, timer.id)))
     for cid in s["lights"]:
         timer = members.get(cid)
         if timer is None:
             tid = str(uuid.uuid4())
-            _create(hg, cid, tid, s, td)
+            steps.append((cid, lambda cid=cid, tid=tid: _create(hg, cid, tid, s, td)))
             enabled = True
         else:
             tid = timer.id
             enabled = timer.enabled
             if _timer_key(timer) != want:
-                _update(hg, cid, timer, s, td)
+                steps.append((cid, lambda cid=cid, timer=timer: _update(hg, cid, timer, s, td)))
                 enabled = True
         if enabled != s["enabled"]:
-            _enable(hg, cid, tid, s["enabled"])
-    cloud.forget("timers")
+            steps.append((cid, lambda cid=cid, tid=tid: _enable(hg, cid, tid, s["enabled"])))
+    try:
+        _run_steps(steps)
+    finally:
+        cloud.forget("timers")
 
 
 def toggle_schedule(sid: str, enabled: bool) -> None:
     hg = homegroup_id()
-    for cid, timer in _members(sid)[1].items():
-        if timer.enabled != enabled:
-            _enable(hg, cid, timer.id, enabled)
-    cloud.forget("timers")
+    steps = [(cid, lambda cid=cid, timer=timer: _enable(hg, cid, timer.id, enabled))
+             for cid, timer in _checked_members().items() if timer.enabled != enabled]
+    try:
+        _run_steps(steps)
+    finally:
+        cloud.forget("timers")
 
 
 def delete_schedule(sid: str) -> None:
     hg = homegroup_id()
-    for cid, timer in _members(sid)[1].items():
-        _delete(hg, cid, timer.id)
-    cloud.forget("timers")
+    steps = [(cid, lambda cid=cid, timer=timer: _delete(hg, cid, timer.id))
+             for cid, timer in _checked_members().items()]
+    try:
+        _run_steps(steps)
+    finally:
+        cloud.forget("timers")

@@ -33,17 +33,20 @@ from .core import (
     _pattern_cls,
     _resolve,
     _settings,
+    change_dark,
+    change_until,
     check_ids,
+    clear_dark_if,
+    clear_until_if,
     controllers,
     dark,
     guest_deadline,
     log_command,
     logger,
     names,
+    new_rule,
     pattern_from_spec,
     record_play,
-    save_dark,
-    save_until,
     state,
     until_rules,
 )
@@ -74,10 +77,10 @@ def _restore(snapshot) -> None:
     for item in snapshot:
         cid = item["id"]
         if not item["on"]:
-            send.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",))
+            send.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",), cid=cid)
         elif item.get("raw"):
             send.write(lambda c, cid=cid, raw=item["raw"]: c.play_pattern(cid, Pattern.from_api(copy.deepcopy(raw))),
-                       invalidate=(f"state:{cid}",))
+                       invalidate=(f"state:{cid}",), cid=cid)
             _mark_playing({cid: item["raw"].get("id")})
 
 
@@ -93,7 +96,7 @@ def _keep_undo(snapshot) -> str:
 
 def _play(ids, pattern) -> None:
     for cid in ids:
-        send.write(lambda c, cid=cid: c.play_pattern(cid, pattern), invalidate=(f"state:{cid}",))
+        send.write(lambda c, cid=cid: c.play_pattern(cid, pattern), invalidate=(f"state:{cid}",), cid=cid)
     _mark_playing({cid: getattr(pattern, "id", None) for cid in ids})
 
 
@@ -153,7 +156,7 @@ def power(ids, on: bool, *, admin: bool, now=None) -> dict:
     if on and not admin:
         _guest_keep_on(ids, now)
     for cid in ids:
-        send.write(lambda c, cid=cid: c.set_on_state(cid, bool(on)), invalidate=(f"state:{cid}",))
+        send.write(lambda c, cid=cid: c.set_on_state(cid, bool(on)), invalidate=(f"state:{cid}",), cid=cid)
     log_command("on" if on else "off", ids)
     if on:
         _end_dark(ids)
@@ -180,7 +183,7 @@ def brightness(ids, pct) -> dict:
             continue
         raw = dict(raw, brightness=level)
         send.write(lambda c, cid=cid, raw=raw: c.play_pattern(cid, Pattern.from_api(raw)),
-                    invalidate=(f"state:{cid}",))
+                    invalidate=(f"state:{cid}",), cid=cid)
         changed.append(cid)
     if changed:
         log_command("brightness", changed, level=round(pct))
@@ -204,12 +207,14 @@ def set_until(ids, hhmm, *, admin: bool, now=None) -> dict | None:
     if not admin:
         at = min(at, guest_deadline(now))
     send.take()
-    # Per controller: a new time replaces that controller's old one.
-    rule = {"at": at.isoformat(), "from": now.isoformat(), "guest": not admin}
-    rules = until_rules()
-    rules.update({cid: dict(rule) for cid in ids})
-    save_until(rules)
-    return dict(rule, ids=ids)
+
+    # Per controller: a new time replaces that controller's old one (and only that one).
+    def arm(rules):
+        for cid in ids:
+            rules[cid] = new_rule(at, now, guest=not admin)
+
+    change_until(arm)
+    return {"at": at.isoformat(), "from": now.isoformat(), "guest": not admin, "ids": ids}
 
 
 def _guest_keep_on(ids, now=None) -> None:
@@ -217,27 +222,29 @@ def _guest_keep_on(ids, now=None) -> None:
 
     Armed (persisted) before the write: after the command's permit, so a refused
     command arms nothing. A controller already held to an earlier time keeps it.
+    Each controller is changed under the rules lock, so two guests' commands on
+    different controllers both keep their deadline.
     """
     now = _local_now(now)
     deadline = guest_deadline(now)
     send.take()
-    rules = until_rules()
-    changed = False
-    for cid in ids:
-        cur = rules.get(cid)
-        if cur and dt.datetime.fromisoformat(cur["at"]) <= deadline:
-            continue
-        rules[cid] = {"at": deadline.isoformat(), "from": now.isoformat(), "guest": True}
-        changed = True
-    if changed:
-        save_until(rules)
+
+    def cap(rules):
+        for cid in ids:
+            cur = rules.get(cid)
+            if cur and dt.datetime.fromisoformat(cur["at"]) <= deadline:
+                continue
+            rules[cid] = new_rule(deadline, now, guest=True)
+
+    change_until(cap)
 
 
 def _drop_until(ids) -> None:
-    rules = until_rules()
-    left = {cid: r for cid, r in rules.items() if cid not in ids}
-    if left != rules:
-        save_until(left)
+    def drop(rules):
+        for cid in ids:
+            rules.pop(cid, None)
+
+    change_until(drop)
 
 
 def enforce_until(now=None, *, allowed=None) -> list[str]:
@@ -245,24 +252,29 @@ def enforce_until(now=None, *, allowed=None) -> list[str]:
 
     Each controller has its own time. Only controllers in ``allowed`` (the connected
     ones, when given) are touched; the others keep their rule for when they are.
+    A rule is cleared only if it is still the one enforced: a command that armed a
+    new time meanwhile keeps it (and that controller isn't turned off if it came first).
     """
     rules = until_rules()
     if not rules:
         return []
     now = _local_now(now)
-    due = [cid for cid, r in sorted(rules.items())
+    due = [(cid, r.get("rule")) for cid, r in sorted(rules.items())
            if dt.datetime.fromisoformat(r["at"]) <= now and (allowed is None or cid in allowed)]
     done = []
-    for cid in due:
+    for cid, rule_id in due:
+        cur = until_rules().get(cid)
+        if cur is None or cur.get("rule") != rule_id:
+            continue  # re-armed (or cleared) since: not ours to enforce
         try:
-            send.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",))
+            send.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",), cid=cid)
         except cloud.CloudError:
             logger.warning("Couldn't turn %s off at the time limit; will retry", cid)
             continue
         done.append(cid)
+        clear_until_if(cid, rule_id)
     if done:
         log_command("off", done, source="keep on until")
-        save_until({cid: r for cid, r in until_rules().items() if cid not in done})
     return done
 
 
@@ -276,17 +288,19 @@ def set_dark(on: bool, now=None, *, allowed=None) -> dict | None:
         return None
     now = _local_now(now)
     until_at = _morning(now).isoformat()
-    current = dark()
-    # One command per controller: several arriving for the same night add up.
-    if current and current.get("until") == until_at:
-        merged = sorted(set(current.get("ids") or []) | set(ids))
-    else:
-        merged = sorted(ids)
-    value = {"until": until_at, "from": now.isoformat(), "ids": merged}
     send.take()
-    save_dark(value)
+
+    # One command per controller: several arriving for the same night add up.
+    def arm(current):
+        if current and current.get("until") == until_at:
+            merged = sorted(set(current.get("ids") or []) | set(ids))
+        else:
+            merged = sorted(ids)
+        return {"until": until_at, "from": now.isoformat(), "ids": merged}
+
+    value = change_dark(arm)
     for cid in ids:
-        send.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",))
+        send.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",), cid=cid)
     log_command("off", ids, source="lights off tonight")
     _drop_until(ids)
     return value
@@ -294,11 +308,15 @@ def set_dark(on: bool, now=None, *, allowed=None) -> dict | None:
 
 def _end_dark(ids) -> None:
     # Someone turned these lights on by hand: that beats "lights off tonight" for them.
-    current = dark()
-    if not current:
-        return
-    left = [i for i in current.get("ids") or [] if i not in ids]
-    save_dark(dict(current, ids=left) if left else None)
+    def end(current):
+        if not current:
+            return None
+        left = [i for i in current.get("ids") or [] if i not in ids]
+        if left == list(current.get("ids") or []):
+            return current
+        return dict(current, ids=left) if left else None
+
+    change_dark(end)
 
 
 def enforce_dark(now=None, *, allowed=None) -> list[str]:
@@ -308,7 +326,7 @@ def enforce_dark(now=None, *, allowed=None) -> list[str]:
         return []
     now = _local_now(now)
     if dt.datetime.fromisoformat(current["until"]) <= now:
-        save_dark(None)
+        clear_dark_if(current.get("rule"))  # only the night it saw: a new one armed meanwhile stays
         return []
     did = []
     armed = set(current.get("ids") or [])
@@ -319,7 +337,9 @@ def enforce_dark(now=None, *, allowed=None) -> list[str]:
         try:
             if not state(cid)["on"]:
                 continue
-            send.write(lambda cl, cid=cid: cl.set_on_state(cid, False), invalidate=(f"state:{cid}",))
+            if cid not in set((dark() or {}).get("ids") or []):
+                continue  # turned on by hand since: that beats "lights off tonight"
+            send.write(lambda cl, cid=cid: cl.set_on_state(cid, False), invalidate=(f"state:{cid}",), cid=cid)
             log_command("off", [cid], source="lights off tonight")
             did.append(cid)
         except cloud.CloudError:
@@ -352,7 +372,7 @@ def enforce_autopilot_off(now=None, *, allowed=None) -> list[str]:
         try:
             if not state(cid)["on"]:
                 continue
-            send.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",))
+            send.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",), cid=cid)
         except cloud.CloudError:
             logger.warning("Couldn't turn %s off after Autopilot's off time; will retry", cid)
             if done:

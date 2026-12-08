@@ -291,6 +291,7 @@
         const s = await deps.status(r.command_id);
         if (s && s.state) r = Object.assign({}, r, s);
       } catch (e) { /* keep asking until the time is up */ }
+      if (deps.onState && !(r.final || FINAL.includes(r.state))) deps.onState(r.state);
       if (r.final || FINAL.includes(r.state)) return r;
     }
     // Still not final: it may or may not have changed.
@@ -299,15 +300,20 @@
   }
 
   // One command per controller in ``ids``, sharing a correlation id. ``value`` is a value
-  // or a function of the controller id. Each stays pending until the hub's answer is final
-  // (``deps.status`` is polled). Resolves to
+  // or a function of the controller id. Every command is posted first (in order), then each
+  // stays pending until the hub's answer is final (``deps.status`` is polled, all at once):
+  // one light's slow answer never holds the next light's command back. Resolves to
   // [{ id, name, ok, unconfirmed, state, reason, text, command_id, error, code }], one per
   // controller, in order; never rejects.
   async function command(deps, ctrls, ids, control, value, correlation) {
     const byId = {};
     (ctrls || []).forEach((c) => { byId[String(c.id)] = c; });
     const corr = correlation || deps.id();
-    const out = [];
+    const out = [], waits = [];
+    const fail = (row, e) => {
+      row.code = e && e.code ? e.code : 'error';
+      row.error = e && e.message ? e.message : 'Not sent';
+    };
     for (const cid of ids) {
       const c = byId[String(cid)] || { id: cid, name: String(cid) };
       const row = { id: String(cid), name: c.name || String(cid), ok: false };
@@ -318,10 +324,14 @@
       }
       const v = typeof value === 'function' ? value(String(cid)) : value;
       const requestId = deps.id();
+      let first;
       try {
         const t = await deps.ticket({ key: c.key, control, value: v, request_id: requestId });
-        const r = await settle(deps, await deps.post({ cid: String(cid), control, value: v, request_id: requestId,
-          correlation_id: corr, bdh_ticket: t.ticket }));
+        first = await deps.post({ cid: String(cid), control, value: v, request_id: requestId,
+          correlation_id: corr, bdh_ticket: t.ticket });
+      } catch (e) { fail(row, e); continue; }
+      if (deps.onState && first && !(first.final || FINAL.includes(first.state))) deps.onState(first.state);
+      waits.push(settle(deps, first).then((r) => {
         Object.assign(row, { state: r.state, reason: r.reason, command_id: r.command_id, final: r.final,
           text: r.text || null });
         row.ok = r.state === 'observed' ||
@@ -336,11 +346,9 @@
           const t = r.text || {};
           row.error = [t.words, t.detail].filter(Boolean).join('. ') || 'Not changed';
         }
-      } catch (e) {
-        row.code = e && e.code ? e.code : 'error';
-        row.error = e && e.message ? e.message : 'Not sent';
-      }
+      }, (e) => fail(row, e)));
     }
+    await Promise.all(waits);
     return { correlation: corr, results: out };
   }
 
@@ -362,7 +370,42 @@
     return { level: 'unconfirmed', text: andList(unk.map((r) => r.name)) + ': ' + first.replace(/^Not/, 'not') + '.' };
   }
 
-  const api = { fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
+  // Tonight's result pill: where a change is, in the same words for admins and guests.
+  // Never a reason code. Pending: "Sending…", then "Sent · Waiting for the lights…" once the
+  // hub has handed it to the lights; final: the state the lights were seen in, "Not confirmed"
+  // (it may have changed) or "Not sent".
+  const PILL = {
+    accepted: { pill: 'Sending\u2026', line: '', tone: 'busy' },
+    dispatched: { pill: 'Sent \u00b7 Waiting for the lights\u2026', line: '', tone: 'busy' },
+    unconfirmed: { pill: 'Not confirmed', line: 'The lights may not have changed. Check them, then try again.', tone: 'warn' },
+    notsent: { pill: 'Not sent', line: 'Try again.', tone: 'err' },
+  };
+  // How long a final pill stays (ms), unless the next action replaces it. Pending ones stay.
+  const PILL_MS = { ok: 4000, warn: 10000, err: 10000 };
+  // A hub command state while it's pending: 'accepted' until the hub has sent it, then 'dispatched'.
+  const pendingPhase = (state) => (state === 'dispatched' || state === 'sending' ? 'dispatched' : 'accepted');
+  // One change's pending phase over all its commands: it never goes back ("sent" for one light
+  // stays "sent" while the next is still being sent).
+  function progress() {
+    let at = 'accepted';
+    return (state) => { if (pendingPhase(state) === 'dispatched') at = 'dispatched'; return at; };
+  }
+  function resultPill(phase, seen) {
+    if (phase === 'seen') return { pill: seen || 'Done', line: '', tone: 'ok' };
+    return Object.assign({}, PILL[phase] || PILL.notsent);
+  }
+  // One phase for a change sent to several lights: 'seen' only when every one was seen to change;
+  // otherwise "not confirmed" if any may have changed, else "not sent".
+  function resultPhase(results) {
+    if (!results || !results.length) return 'notsent';
+    if (results.every((r) => r.ok)) return 'seen';
+    if (results.some((r) => !r.ok && r.unconfirmed)) return 'unconfirmed';
+    return 'notsent';
+  }
+  // The words for a state the lights were seen in.
+  const seenWords = (on, pattern) => (on ? 'Playing ' + ((pattern && pattern.name) || 'the lights') : 'Lights off');
+
+  const api = { PILL, PILL_MS, pendingPhase, progress, resultPill, resultPhase, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
     dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;

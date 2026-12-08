@@ -4,9 +4,10 @@ This is the only way a person changes the lights. Every command:
 
 1. Checks the controller it was connected as: the Gemstone account and the
    controller id in ``local_id`` (``connector_changed`` otherwise). The
-   command then runs pinned to those credentials (``cloud.pinned``): its
-   reads, login and writes use that account, and every write first checks
-   the saved account is still it.
+   command then runs as one ``cloud.operation``: that account snapshot, a
+   client of its own, its send-by time (checked at each write) and, for a
+   schedule edit, the timers it checked. Every write first checks the saved
+   account is still it.
 2. Checks the value and what it points at (the pattern is in the account's
    folders or library; the lights named by an admin edit are all connected).
 3. Runs the writer under :func:`send.permitted`: the hub's one write permit
@@ -15,7 +16,8 @@ This is the only way a person changes the lights. Every command:
 4. Once the permit is taken it never returns ``Refused``: an error after that
    raises, and the runtime answers ``uncertain``. One permit is one vendor
    write, never resent (a schedule edit is the one multi-write command: one
-   timer per light, each checked against send-by before it goes).
+   timer per light, each checked against send-by before it goes; if it stops
+   partway, which lights changed is kept for the page).
 
 Account-wide controls (tonight's window, Autopilot, timers) go to the
 *anchor*: the connected controller with the lowest id. Anything else is
@@ -26,10 +28,8 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 
 from bdh_sdk import appliances as ap
-from bdh_sdk import settings as sdk_settings
 
 from . import (  # noqa: F401
     apply,
@@ -170,36 +170,60 @@ def _run(cid, cmd, admin):
     raise _Refuse("invalid_value", f"Gemstone lights have no {control} control.")
 
 
-def _touched(sid):
-    """The lights schedule ``sid`` has timers on now (an edit may delete them)."""
-    return sorted(core._members(sid)[1]) if sid else []
+def _members(sid):
+    """``{controller id: timer}`` for schedule ``sid`` now (one read; the edit writes only these)."""
+    return dict(core._members(sid)[1]) if sid else {}
 
 
 def _timer(value):
     """A schedule edit. Every controller it will touch (the schedule's lights now, and the ones it
-    names) must be connected, checked before any write: otherwise the whole edit is refused."""
-    op = value.get("op")
-    if op == "save":
+    names) must be connected, checked before any write: otherwise the whole edit is refused. The
+    timers checked are fixed in the operation (its targets): the writer touches only those."""
+    op = cloud.current()
+    kind = value.get("op")
+    if kind == "save":
         body = _obj(value.get("schedule"))
         lights = body.get("lights")
-        old = _touched(str(body.get("id") or ""))
-        _all_connected(sorted(set(old) | set(lights if isinstance(lights, list) else [])), "That schedule")
+        members = _members(str(body.get("id") or ""))
+        _all_connected(sorted(set(members) | set(lights if isinstance(lights, list) else [])), "That schedule")
         s = core.check_save(body)
-        _all_connected(sorted(set(old) | set(s["lights"])), "That schedule")
+        _all_connected(sorted(set(members) | set(s["lights"])), "That schedule")
+        op.resolve({**{cid: None for cid in s["lights"]}, **members})
         vendor_config.save_schedule(s)
         return {"saved": s["id"]}
     sid = str(value.get("id") or "")
-    if op in ("enable", "disable"):
-        s = core.check_toggle(sid, op == "enable")
-        _all_connected(sorted(set(s["lights"]) | set(_touched(s["id"]))), "That schedule")
-        vendor_config.toggle_schedule(s["id"], op == "enable")
+    if kind in ("enable", "disable", "delete"):
+        s = core.check_toggle(sid, kind == "enable")
+        members = _members(s["id"])
+        _all_connected(sorted(set(s["lights"]) | set(members)), "That schedule")
+        op.resolve(members)
+        if kind == "delete":
+            vendor_config.delete_schedule(s["id"])
+            return {"deleted": s["id"]}
+        vendor_config.toggle_schedule(s["id"], kind == "enable")
         return {"toggled": s["id"]}
-    if op == "delete":
-        s = core.check_toggle(sid, False)
-        _all_connected(sorted(set(s["lights"]) | set(_touched(s["id"]))), "That schedule")
-        vendor_config.delete_schedule(s["id"])
-        return {"deleted": s["id"]}
     raise _Refuse("invalid_value", "Save, enable, disable or delete.")
+
+
+def _and(names):
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def partial_text(exc) -> str:
+    """Which part of a schedule edit went out: "Changed on House. Hot Tub may not have changed. ..." """
+    try:
+        by_id = {c["id"]: c["name"] for c in core.controllers()}
+    except Exception:
+        by_id = {}
+    name = lambda cid: by_id.get(cid) or cid  # noqa: E731
+    out = []
+    if exc.changed:
+        out.append(f"Changed on {_and(name(c) for c in exc.changed)}.")
+    out.append(f"{name(exc.unsure)} may not have changed.")
+    if exc.untouched:
+        out.append(f"Not changed on {_and(name(c) for c in exc.untouched)}.")
+    return " ".join(out)
 
 
 def _unknown(cmd, exc):
@@ -219,8 +243,7 @@ def execute(appliance, cmd):
     pin = parse_local_id(appliance.local_id)
     try:
         # Asked now, never a cached email: a changed account must refuse before anything is sent.
-        with sdk_settings.strict(time.monotonic() + 5):
-            current = cloud.credentials()
+        current = cloud.strict_saved()
     except Exception:
         return ap.Refused("hub_unreachable", "The hub couldn't confirm the Gemstone account. Nothing was sent.")
     if pin is None or not all(current) or cloud.account_hash(current) != pin[0]:
@@ -231,52 +254,59 @@ def execute(appliance, cmd):
     # A schedule edit writes one timer per light; every other control is one vendor write.
     writes = None if cmd.control == "gemstone_timer_edit" else 1
     try:
-        with cloud.pinned(current), send.permitted(lambda: ap.preflight(cmd), send_by=cmd.send_by,
-                                                   writes=writes) as permit:
-            try:
-                if cid not in {c["id"] for c in core.controllers()}:
-                    raise _Refuse("connector_changed", "Those lights aren't on the Gemstone account any more.")
-                _run(cid, cmd, admin)
-            except send.Refused as exc:
-                return exc.refused
-            except _Refuse as exc:
-                if permit.passed:
+        # The whole command is one operation: this account snapshot, its own client, its send-by.
+        with cloud.operation(current, send_by=cmd.send_by) as op:
+            with send.permitted(lambda: ap.preflight(cmd), writes=writes) as permit:
+                try:
+                    if cid not in {c["id"] for c in core.controllers()}:
+                        raise _Refuse("connector_changed", "Those lights aren't on the Gemstone account any more.")
+                    _run(cid, cmd, admin)
+                except send.Refused as exc:
+                    return exc.refused
+                except vendor_config.PartlyDone as exc:
+                    try:
+                        core.remember_partial(cmd.command_id, partial_text(exc))
+                    except Exception:
+                        log.warning("Couldn't keep which part of %s went out", cmd.command_id)
                     return _unknown(cmd, exc)
-                return ap.Refused(exc.reason, exc.message)
-            except (core.Invalid, core.NotFound) as exc:
-                if permit.passed:
-                    return _unknown(cmd, exc)
-                return ap.Refused("invalid_value", str(exc))
-            except core.Forbidden as exc:
-                if permit.passed:
-                    return _unknown(cmd, exc)
-                # A guest past what guests may do (clearing a time limit): nothing changed.
-                return ap.Refused("invalid_value", str(exc))
-            except (cloud.CloudError, cloud.NotConfigured) as exc:
-                if permit.passed:
-                    return _unknown(cmd, exc)
-                log.info("Gemstone %s not sent (%s)", cmd.control, type(exc).__name__)
-                return ap.Refused("offline", "Gemstone didn't answer. Nothing was sent.")
-            except Exception as exc:
-                if permit.passed:
-                    return _unknown(cmd, exc)
-                log.warning("Gemstone %s not sent (%s)", cmd.control, type(exc).__name__)
-                return ap.Refused("offline", "Gemstone didn't answer. Nothing was sent.")
+                except _Refuse as exc:
+                    if permit.passed:
+                        return _unknown(cmd, exc)
+                    return ap.Refused(exc.reason, exc.message)
+                except (core.Invalid, core.NotFound) as exc:
+                    if permit.passed:
+                        return _unknown(cmd, exc)
+                    return ap.Refused("invalid_value", str(exc))
+                except core.Forbidden as exc:
+                    if permit.passed:
+                        return _unknown(cmd, exc)
+                    # A guest past what guests may do (clearing a time limit): nothing changed.
+                    return ap.Refused("invalid_value", str(exc))
+                except (cloud.CloudError, cloud.NotConfigured) as exc:
+                    if permit.passed:
+                        return _unknown(cmd, exc)
+                    log.info("Gemstone %s not sent (%s)", cmd.control, type(exc).__name__)
+                    return ap.Refused("offline", "Gemstone didn't answer. Nothing was sent.")
+                except Exception as exc:
+                    if permit.passed:
+                        return _unknown(cmd, exc)
+                    log.warning("Gemstone %s not sent (%s)", cmd.control, type(exc).__name__)
+                    return ap.Refused("offline", "Gemstone didn't answer. Nothing was sent.")
+            if not permit.passed:
+                # Nothing needed changing (brightness on lights that are off, an empty edit): still
+                # take the permit, so an accepted command always had one.
+                try:
+                    op.check_account()
+                except cloud.AccountChanged:
+                    return ap.Refused("connector_changed", "The Gemstone account changed. Nothing was sent.")
+                except Exception:
+                    return ap.Refused("hub_unreachable",
+                                      "The hub couldn't confirm the Gemstone account. Nothing was sent.")
+                refused = ap.preflight(cmd)
+                if refused:
+                    return refused
     finally:
         core.actor.reset(token)
         from . import worker
         worker.poke()
-    if not permit.passed:
-        # Nothing needed changing (brightness on lights that are off, an empty edit): still
-        # take the permit, so an accepted command always had one.
-        with cloud.pinned(current):
-            try:
-                cloud.check_pinned(send._strict_saved)
-            except cloud.AccountChanged:
-                return ap.Refused("connector_changed", "The Gemstone account changed. Nothing was sent.")
-            except Exception:
-                return ap.Refused("hub_unreachable", "The hub couldn't confirm the Gemstone account. Nothing was sent.")
-        refused = ap.preflight(cmd)
-        if refused:
-            return refused
     return ap.Accepted("Sent to the lights.")

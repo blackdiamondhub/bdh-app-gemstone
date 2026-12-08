@@ -94,15 +94,22 @@ def report(key, cid, online=True, *, cause=None, now=None):
 
 
 def sync_once(now=None):
-    """Propose every controller, report the connected ones; their ``{controller id: key}``."""
-    current = cloud.credentials()
-    if not all(current):
+    """Propose every controller, report the connected ones; their ``{controller id: key}``.
+
+    Runs in the poll's operation: every read is that account's. If the saved account
+    changed after the reads, nothing is proposed or reported (the next poll uses the new one).
+    """
+    op = cloud.current()
+    if not all(op.creds):
         return {}
-    account = cloud.account_hash(current)
+    account = op.account
     try:
         ctrls = core.controllers()
     except cloud.CloudError as exc:
         log.warning("Gemstone poll unavailable (%s)", type(exc).__name__)
+        return {}
+    if not op.still_current():
+        log.info("Gemstone account changed during a poll; its results are dropped")
         return {}
     connected = {}
     for c in ctrls:
@@ -114,9 +121,14 @@ def sync_once(now=None):
             continue
         connected[c["id"]] = reg.key
         try:
-            report(reg.key, c["id"], c.get("online", True), now=now)
+            vals = values(c["id"], c.get("online", True))
         except cloud.CloudError as exc:
             log.info("Gemstone state for %s unavailable (%s)", reg.key, type(exc).__name__)
+        else:
+            if not op.still_current():
+                log.info("Gemstone account changed during a poll; its results are dropped")
+                return {}
+            ap.report(reg.key, vals)
         _say(reg.key, OFFLINE, c.get("online") is False)
     snapshot.forget_missing(account, {c["id"] for c in ctrls})
     _forget_unconnected(set(connected.values()))
@@ -133,6 +145,8 @@ def _automate(connected, now=None):
             changed.update(fn(now, allowed=allowed) or ())
         except Exception:
             log.exception("%s check failed", name)
+    if changed and not cloud.current().still_current():
+        return sorted(changed)  # written under the old account (each write checked it): not reported
     for cid in sorted(changed):
         try:
             report(connected[cid], cid, cause="connector_schedule", now=now)
@@ -167,26 +181,30 @@ def run_cleanup(now=None) -> int | None:
 
 
 def tick(now=None):
+    """One poll, in one operation: the account read once, its own client, every read and write
+    fenced on that account (a change mid-poll drops the rest of the poll)."""
     try:
         drop_legacy_rules()
     except Exception:
         log.exception("legacy rule check failed")
     connected = {}
-    try:
-        connected = sync_once(now)
-    except Exception as exc:
-        log.error("Gemstone poll failed (%s)", type(exc).__name__)
-    if connected:
-        _automate(connected, now)
-    try:
-        run_cleanup(now)
-    except Exception:
-        log.exception("guest cleanup failed")
-    try:
-        if cloud.configured():
+    with cloud.operation() as op:
+        try:
+            connected = sync_once(now)
+        except Exception as exc:
+            log.error("Gemstone poll failed (%s)", type(exc).__name__)
+        if connected and op.still_current():
+            _automate(connected, now)
+        if not all(op.creds) or not op.still_current():
+            return connected
+        try:
+            run_cleanup(now)
+        except Exception:
+            log.exception("guest cleanup failed")
+        try:
             core.note_outside_plays(now)
-    except Exception:
-        log.exception("outside play check failed")
+        except Exception:
+            log.exception("outside play check failed")
     return connected
 
 

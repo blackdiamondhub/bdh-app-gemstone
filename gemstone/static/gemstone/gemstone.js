@@ -466,69 +466,112 @@
     } catch (e) { /* keep the last state */ }
   }
   function refreshSoon(ms) { clearTimeout(stateT); stateT = setTimeout(refreshState, ms); }
-  // Show ``apply`` now, send ``send`` in the background, put things back if it fails.
-  async function optimistic(list, apply, send) {
-    const before = list.map((c) => [c, c.state]);
-    apply();
+  // Tonight's play and on/off: the switch and the card stay where the person put them (with a
+  // spinner) while the change is out; the hero keeps what the lights were last seen doing until
+  // they're seen to change. The pill says where the change is (GemstoneCore.resultPill).
+  let W = null; // { ids, on, pattern }: sent, not yet seen
+  let resTimer = null, resTok = 0;
+  function showResult(r) {
+    const el = $('t-res');
+    if (!el) return;
+    clearTimeout(resTimer);
+    el.className = 't-res ' + r.tone;
+    el.querySelector('b').textContent = r.pill;
+    el.querySelector('span').textContent = r.line || '';
+    el.hidden = false;
+    // On a phone the hero is short: the pill takes the label's (and with a second line, the subtitle's) place.
+    const hero = $('t-hero');
+    hero.classList.add('g-res');
+    hero.classList.toggle('g-res2', !!r.line);
+    const ms = Core.PILL_MS[r.tone];
+    if (ms) resTimer = setTimeout(() => { el.hidden = true; hero.classList.remove('g-res', 'g-res2'); }, ms);
+  }
+  // A pending command's progress for the pill: it never goes back (one light "sent", the next
+  // "sending" still reads "Sent").
+  function onPending(tok) {
+    const phase = Core.progress();
+    return (st) => { const at = phase(st); if (tok === resTok) showResult(Core.resultPill(at)); };
+  }
+  const wantOf = (c) => (W && c && W.ids.includes(c.id)
+    ? { on: W.on, pattern: W.pattern || (c.state && c.state.pattern) } : (c && c.state) || {});
+  async function sendWant(list, want, control, value) {
+    const me = { ids: list.map((c) => c.id), on: !!want.on, pattern: want.pattern || null };
+    const tok = ++resTok;
+    W = me;
+    showResult(Core.resultPill('accepted'));
     renderView();
     pending++;
-    try { return await send(); } catch (e) {
-      before.forEach(([c, st]) => { c.state = st; });
-      renderView();
-      fail(e);
-      return null;
-    } finally {
-      pending--;
-      if (!pending) refreshSoon(2000);
+    const deps = Object.assign({}, cmdDeps, {
+      onState: onPending(tok),
+    });
+    let res = { results: [] };
+    try { res = await Core.command(deps, S.controllers, me.ids, control, value); } catch (e) { /* not sent */ }
+    pending--;
+    const phase = Core.resultPhase(res.results);
+    // Seen: now it's a fact. Otherwise the hero keeps the last state the lights were seen in.
+    if (phase === 'seen') {
+      list.forEach((c) => { c.state = Object.assign({}, c.state, { on: me.on }, me.pattern ? { pattern: me.pattern } : {}); });
     }
+    if (W === me) W = null;
+    if (tok === resTok) {
+      const r = Core.resultPill(phase, Core.seenWords(me.on, me.pattern || ((list[0] || {}).state || {}).pattern));
+      const shell = res.results.find((x) => x.code === 'no_shell');
+      if (shell) r.line = shell.error; // outside the hub's page: say where to open it
+      showResult(r);
+    }
+    renderView();
+    if (!pending) refreshSoon(2000);
+    return res;
   }
 
   async function play(ref, preview) {
     const ids = sel.slice(), list = selCtrls();
-    const name = (preview && preview.name) || ref.name || 'pattern';
-    toast(['Playing ', { b: name }, ' on ' + namesOf(list)]);
+    if (!list.length) return;
     if (ref && ref.id) {
       const was = playsNow()[ref.id] || {};
       myPlays[ref.id] = { n: (was.n || 0) + 1, at: new Date().toISOString() };
     }
-    await optimistic(list,
-      () => list.forEach((c) => { c.state = { on: true, pattern: preview || (c.state && c.state.pattern) }; }),
-      () => cmd(ids, 'gemstone_play', ref.id ? { pattern: ref.id } : { color: ref.color, name: ref.name || '' }));
+    const pattern = preview || (ref.name ? { name: ref.name } : null);
+    await sendWant(list.filter((c) => ids.includes(c.id)), { on: true, pattern },
+      'gemstone_play', ref.id ? { pattern: ref.id } : { color: ref.color, name: ref.name || '' });
   }
 
   // ------------------------------------------------------------ lights switch (off = preview on the picture only)
-  // The switch mirrors the real lights: it is on when any selected controller is on.
+  // The switch mirrors the real lights (on when any selected controller is on), or the change
+  // that's out to them.
   let PV = null; // { ref, pat } previewed on the picture while the lights are off
   // Create's "Show on house" try: { prevName, prevOn, undo, ids, timer } while the design is on the lights.
   let T = null;
   const lightsOn = () => selCtrls().some((c) => c.state && c.state.on);
+  const wantOn = () => selCtrls().some((c) => wantOf(c).on);
   function choose(ref, pat) {
-    if (lightsOn()) { PV = null; play(ref, pat); return; }
+    if (wantOn()) { PV = null; play(ref, pat); return; }
     PV = { ref, pat };
     renderView();
   }
   async function setLights(on) {
-    const list = selCtrls(), ids = sel.slice();
+    const list = selCtrls();
     if (!list.length) return;
     if (on && PV) {
       const p = PV; PV = null;
       await play(p.ref, p.pat);
     } else {
-      toast([on ? 'Turning on ' : 'Turning off ', { b: namesOf(list) }]);
-      await optimistic(list, () => list.forEach((c) => { c.state = Object.assign({}, c.state, { on }); }),
-        () => cmd(ids, 'power', !!on));
+      await sendWant(list, { on: !!on }, 'power', !!on);
     }
   }
   function renderLights() {
-    const on = lightsOn();
+    const on = wantOn(), busy = !!W;
     root.querySelectorAll('[data-lights]').forEach((b) => {
       b.classList.toggle('on', on);
+      b.classList.toggle('busy', busy);
+      if (!b.querySelector('.g-spin')) b.appendChild(h('span', 'g-spin'));
       b.querySelector('.g-st').textContent = on ? 'LIVE' : 'PREVIEW';
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      b.setAttribute('aria-busy', busy ? 'true' : 'false');
     });
     const t = $('t-hero'), c = $('c-hero');
-    t.classList.toggle('g-lv', on);
-    t.classList.toggle('g-pvw', !on && !!PV);
+    t.classList.toggle('g-lv', lightsOn());
+    t.classList.toggle('g-pvw', !lightsOn() && !!PV);
     // Create is a fitting room: only a "Show on house" try puts it on the lights.
     c.classList.toggle('g-lv', !!T);
     c.classList.toggle('g-pvw', !T);
@@ -575,11 +618,11 @@
     cv.width = 540; cv.height = 224; cv.style.objectFit = 'cover';
     pv.appendChild(cv); c.appendChild(pv);
     strip(cv, p, 1.3);
-    const first = selCtrls()[0];
+    const first = selCtrls()[0], want = wantOf(first);
     if (PV && !lightsOn() && PV.pat.id === p.id) {
       c.classList.add('g-pvw'); pv.appendChild(h('span', 'pl g-pvb', 'PREVIEW'));
-    } else if (first && first.state && first.state.on && first.state.pattern && first.state.pattern.id === p.id) {
-      c.classList.add('on'); pv.appendChild(h('span', 'pl', 'LIVE'));
+    } else if (first && want.on && want.pattern && want.pattern.id === p.id) {
+      c.classList.add('on'); pv.appendChild(h('span', 'pl' + (W ? ' busy' : ''), 'LIVE'));
     }
     const info = designInfo(p);
     const cb = h('div', 'g-cb');
@@ -773,6 +816,9 @@
 
   // ------------------------------------------------------------ tonight
   let bright = null, brightTimer = null, brightLive = false;
+  // The brightness last set on this pattern: the slider stays there (it never moves back on its
+  // own) until another pattern plays.
+  let brightSet = null; // { pct, pid }
   // While the brightness slider is moving the pictures follow it before the lights do.
   const withBright = (p) => (brightLive && p && bright != null
     ? Object.assign({}, p, { brightness: Math.round(Math.max(1, bright) * 255 / 100) }) : p);
@@ -825,7 +871,8 @@
     const anyOn = list.some((c) => c.state && c.state.on);
     if (bright == null || !brightTimer) {
       const p = st.pattern;
-      setSlider($('t-bslider'), p ? Math.round(p.brightness * 100 / 255) : 100);
+      if (brightSet && !(p && p.id === brightSet.pid)) brightSet = null;
+      setSlider($('t-bslider'), brightSet ? brightSet.pct : p ? Math.round(p.brightness * 100 / 255) : 100);
     }
     setSlider($('m-bslider'), sliders.get($('t-bslider')).value);
     ['t-bslider', 'm-bslider'].forEach((id) => $(id).classList.toggle('dis', !anyOn));
@@ -1377,18 +1424,25 @@
       clearTimeout(brightTimer);
       brightTimer = setTimeout(async () => {
         const pct = Math.max(1, v), list = selCtrls();
-        const old = list.map((c) => [c, c.state && c.state.pattern && c.state.pattern.brightness]);
-        list.forEach((c) => { if (c.state && c.state.pattern) c.state.pattern.brightness = Math.round(pct * 255 / 100); });
         brightTimer = null; brightLive = false;
+        const lit = list.filter((c) => c.state && c.state.on);
+        if (!lit.length) return;
+        const pp = lit[0].state.pattern;
+        brightSet = pp ? { pct, pid: pp.id } : null;
+        // The slider stays where it was put; the pill says whether the lights took it.
+        const tok = ++resTok;
+        showResult(Core.resultPill('accepted'));
         pending++;
-        try {
-          const lit = list.filter((c) => c.state && c.state.on).map((c) => c.id);
-          if (lit.length) await cmd(lit, 'brightness_pct', pct);
-        } catch (e) {
-          old.forEach(([c, b]) => { if (b != null && c.state && c.state.pattern) c.state.pattern.brightness = b; });
-          fail(e);
-          renderView();
-        } finally { pending--; if (!pending) refreshSoon(2000); }
+        const deps = Object.assign({}, cmdDeps, {
+          onState: onPending(tok),
+        });
+        let res = { results: [] };
+        try { res = await Core.command(deps, S.controllers, lit.map((c) => c.id), 'brightness_pct', pct); } catch (e) { /* not sent */ }
+        pending--;
+        const phase = Core.resultPhase(res.results);
+        if (phase === 'seen') lit.forEach((c) => { if (c.state.pattern) c.state.pattern.brightness = Math.round(pct * 255 / 100); });
+        if (tok === resTok) showResult(Core.resultPill(phase, 'Brightness ' + pct + '%'));
+        if (!pending) refreshSoon(2000);
       }, 300);
     };
   if (!SETUP) ['t-bslider', 'm-bslider'].forEach((id) => makeSlider($(id), onBright($(id)), commitBright));

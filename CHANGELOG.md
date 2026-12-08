@@ -24,4 +24,16 @@
 - The page keeps a change pending until the hub answers finally; "Not confirmed" is its own
   outcome. Unconnected lights are dimmed everywhere (chips, cards, Plan and Autopilot picks)
   and never show On or Off. Settings lists each unconnected controller.
+- Each command, poll and automation pass runs in one fixed operation: the account it was
+  checked against, its own logged-in client and the controllers it checked. Nothing re-reads
+  the saved account, a shared client or timer membership mid-way; a poll whose account
+  changed drops its results and reports nothing.
+- Guest off-time rules are changed under a lock, and the worker clears only the exact rule it
+  enforced, so two guests on different lights both keep their deadline.
+- A schedule edit that fails part-way says which part ("Changed on House. Hot Tub may not
+  have changed."). Only a timer edit may write more than once.
+- Command results on Tonight: "Sending…", "Sent · Waiting for the lights…", then the new
+  state once seen, or "Not confirmed" (amber) / "Not sent" (red). The switch and pattern stay
+  where you put them with a spinner; the hero changes only when the lights are seen to change.
+- A change to several lights is sent to all of them first, then confirmed in parallel.
 - Requires bdh-sdk 0.66.0b2 or later.

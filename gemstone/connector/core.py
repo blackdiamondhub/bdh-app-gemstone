@@ -579,7 +579,7 @@ def drop_legacy_rules() -> bool:
 
 
 def _rules_account() -> str:
-    """The account armed rules belong to: the command's pinned one, else the saved one."""
+    """The account armed rules belong to: the running operation's (a command's, a poll's)."""
     return cloud.account_hash(cloud.credentials())
 
 
@@ -597,11 +597,45 @@ def until_rules() -> dict:
 
 
 def save_until(lights: dict) -> None:
+    """Replace this account's rules (callers hold :data:`rules_lock`; see :func:`change_until`)."""
     store = app_state(APP)
     if lights:
         store.set("until", {"account": _rules_account(), "lights": lights})
     else:
         store.delete("until")
+
+
+#: Every read-modify-write of the armed rules ("keep on until", "lights off tonight") holds this,
+#: so two commands (or a command and the worker) never lose each other's change.
+rules_lock = threading.RLock()
+
+
+def new_rule(at, now, *, guest: bool) -> dict:
+    """One controller's "keep on until": its own id, so the worker clears only the rule it enforced."""
+    return {"at": at.isoformat(), "from": now.isoformat(), "guest": bool(guest), "rule": uuid.uuid4().hex}
+
+
+def change_until(fn) -> dict:
+    """``fn(rules)`` changes a copy of this account's rules in place, atomically; the rules saved."""
+    with rules_lock:
+        rules = until_rules()
+        before = copy.deepcopy(rules)
+        fn(rules)
+        if rules != before:
+            save_until(rules)
+        return rules
+
+
+def clear_until_if(cid: str, rule_id) -> bool:
+    """Drop ``cid``'s rule only if it is still rule ``rule_id`` (the one the worker enforced)."""
+    with rules_lock:
+        rules = until_rules()
+        cur = rules.get(cid)
+        if cur is None or cur.get("rule") != rule_id:
+            return False
+        del rules[cid]
+        save_until(rules)
+        return True
 
 
 def until() -> dict | None:
@@ -854,11 +888,58 @@ def dark() -> dict | None:
 
 
 def save_dark(value: dict | None) -> None:
+    """Replace "lights off tonight" (callers hold :data:`rules_lock`)."""
     store = app_state(APP)
     if value:
         store.set("dark", dict(value, account=_rules_account()))
     else:
         store.delete("dark")
+
+
+def change_dark(fn) -> dict | None:
+    """``fn(current)`` -> the new value (None to clear), atomically; the value saved.
+
+    Each saved value gets a new ``rule`` id, so the worker's expiry clears only the one it saw.
+    """
+    with rules_lock:
+        current = dark()
+        new = fn(copy.deepcopy(current) if current else None)
+        if new != current:
+            save_dark(dict(new, rule=uuid.uuid4().hex) if new else None)
+        return dark()
+
+
+def clear_dark_if(rule_id) -> bool:
+    with rules_lock:
+        current = dark()
+        if not current or current.get("rule") != rule_id:
+            return False
+        save_dark(None)
+        return True
+
+
+# --- which part of a schedule edit went out
+
+PARTIAL_KEEP = 20
+_partial_lock = threading.Lock()
+
+
+def remember_partial(command_id, text: str) -> None:
+    """Keep what a schedule edit that stopped partway changed, for the page (the last few)."""
+    if not command_id:
+        return
+    with _partial_lock:
+        store = app_state(APP)
+        kept = [p for p in (store.get("partial") or []) if isinstance(p, list) and p[0] != str(command_id)]
+        kept.append([str(command_id), str(text)[:400]])
+        store.set("partial", kept[-PARTIAL_KEEP:])
+
+
+def partial(command_id) -> str | None:
+    for cid, text in app_state(APP).get("partial") or []:
+        if cid == str(command_id):
+            return text
+    return None
 
 
 def _morning(now) -> dt.datetime:

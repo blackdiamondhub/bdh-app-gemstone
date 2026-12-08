@@ -9,6 +9,7 @@ test (``ExecuteHarness`` is strict).
 import ast
 import datetime as dt
 import pathlib
+import threading
 from unittest.mock import patch
 
 from bdh_sdk import appliances as ap
@@ -32,6 +33,28 @@ from gemstone.plugin import spec
 from .tests import Fresh
 
 PACKAGE = pathlib.Path(__file__).resolve().parents[1]
+_AUTOMATE = worker._automate  # ConnectorCase stubs it; some tests run the real one
+OTHER = "someone-else@example.com"
+
+
+class _Owned:
+    """A logged-in client of its own: the fake cloud, with every write tagged by which login sent it."""
+
+    WRITES = ("set_on_state", "play_pattern", "create_timer", "update_timer", "set_timer_enabled",
+              "delete_timer", "update_events_settings", "save_pattern", "save_folder", "delete_pattern")
+
+    def __init__(self, fake, n, email, log):
+        self._fake, self.n, self.email, self._log = fake, n, email, log
+
+    def __getattr__(self, name):
+        attr = getattr(self._fake, name)
+        if name not in self.WRITES:
+            return attr
+
+        async def write(*args, **kwargs):
+            self._log.append((self.n, self.email, name, args[:1]))
+            return await attr(*args, **kwargs)
+        return write
 
 
 class ConnectorCase(Fresh, TestCase):
@@ -43,13 +66,15 @@ class ConnectorCase(Fresh, TestCase):
         self.vendor = VendorDouble()
         real = cloud.write
 
-        def guarded(fn, *, invalidate=(), before=None):
+        def guarded(fn, *, invalidate=(), before=None, **kw):
             def go():
                 if before is not None:
                     before()
+                else:
+                    cloud.current().check_account()
                 self.vendor.write("cloud")
 
-            return real(fn, invalidate=invalidate, before=go)
+            return real(fn, invalidate=invalidate, before=go, **kw)
 
         patch.object(cloud, "write", guarded).start()
         self.hub = FakeAppliances("gemstone")
@@ -289,12 +314,11 @@ class AccountPinTests(ConnectorCase):
         self.assertEqual(cloud.read("probe", 60, fn), 1)
         self.assertEqual(cloud.read("probe", 60, fn), 1)
         other = ("someone-else@example.com", "pw")
-        for scope in (lambda: cloud.pinned(other),  # a command pinned to another account
-                      lambda: patch.object(cloud, "saved_credentials", lambda: other)):  # the worker, after a change
-            with self.subTest(scope=scope), scope():
-                self.assertIsNone(cloud.peek("probe", 60))
-        with cloud.pinned(other):
+        with cloud.operation(other):  # a command checked against another account
+            self.assertIsNone(cloud.peek("probe", 60))
             self.assertEqual(cloud.read("probe", 60, fn), 2)
+        with patch.object(cloud, "saved_credentials", lambda: other), cloud.operation():  # the next poll
+            self.assertEqual(cloud.peek("probe", 60), 2)
         self.assertEqual(cloud.peek("probe", 60), 1)
 
     def test_rules_armed_for_another_account_are_ignored(self):
@@ -305,7 +329,8 @@ class AccountPinTests(ConnectorCase):
         self.assertIsNotNone(core.until())
         self.assertIsNotNone(core.dark())
         self.fake.writes.clear()
-        with patch.object(cloud, "saved_credentials", lambda: ("someone-else@example.com", "pw")):
+        with patch.object(cloud, "saved_credentials", lambda: ("someone-else@example.com", "pw")), \
+                cloud.operation():
             self.assertEqual(core.until_rules(), {})
             self.assertIsNone(core.until())
             self.assertIsNone(core.dark())
@@ -364,7 +389,7 @@ class OneWritePerPermitTests(ConnectorCase):
             await client.set_on_state("tub", True)
 
         send_by = ap._clock() + 60
-        with send.permitted(lambda: None, send_by=send_by, writes=None):
+        with cloud.operation(cloud.credentials(), send_by=send_by), send.permitted(lambda: None, writes=None):
             send.write(on)
             send.write(on)  # before send_by: fine
             with patch.object(ap, "_clock", lambda: send_by + 1), self.assertRaises(send.SendByPassed):
@@ -476,8 +501,8 @@ class NegativeControlTests(ConnectorCase):
         keys = self.connect("house")
         self.fake.writes.clear()
 
-        def unguarded(fn, *, invalidate=()):
-            return cloud.write(fn, invalidate=invalidate)  # skips send's permit
+        def unguarded(fn, *, invalidate=(), **kw):
+            return cloud.write(fn, invalidate=invalidate, **kw)  # skips send's permit
 
         with patch.object(send, "write", unguarded), self.assertRaises(AssertionError) as cm:
             self.send(keys["house"], "power", False)
@@ -505,6 +530,308 @@ class AutomationTests(ConnectorCase):
         self.assertEqual(core.until()["ids"], ["tub"])
 
 
+class OperationTests(ConnectorCase):
+    """A command or a poll is one operation: one account snapshot, its own client, its checked targets.
+    Nothing is read again after it was checked."""
+
+    def setUp(self):
+        super().setUp()
+        self.keys = self.connect("house", "tub")
+        self.fake.writes.clear()
+        self.clients, self.sent_by = [], []
+
+        async def factory(email, password):
+            self.logins.append(email)
+            client = _Owned(self.fake, len(self.clients) + 1, email, self.sent_by)
+            self.clients.append(client)
+            return client
+
+        cloud.reset()  # no idle client from before: every login below is one of these
+        patch.object(cloud, "client_factory", factory).start()
+
+    def at_dispatch(self, hook):
+        """Run ``hook`` once, between a command's login and its write (inside the write's account check)."""
+        real = cloud.Operation.check_account
+        fired = []
+
+        def check(op, read=None):
+            if op.send_by is not None and not fired:
+                fired.append(1)
+                hook()
+            return real(op, read)
+
+        patch.object(cloud.Operation, "check_account", check).start()
+        return fired
+
+    def other_login(self):
+        """Another operation (a page request, the next poll) logs in meanwhile, after a reset."""
+        cloud.reset()
+
+        def go():
+            with cloud.operation(cloud.strict_saved()) as op:  # the account in the settings now
+                op.login()
+        th = threading.Thread(target=go)
+        th.start()
+        th.join()
+
+    def test_a_replaced_shared_client_gets_no_late_write(self):
+        fired = self.at_dispatch(self.other_login)
+        state, reason = self.send(self.keys["house"], "power", False)
+        self.assertEqual(fired, [1])
+        self.assertIn(state, ("dispatched", "observed"), reason)
+        self.assertGreaterEqual(len(self.clients), 2)
+        # The one write went through the command's own client; the new one sent nothing.
+        self.assertEqual(self.sent_by, [(1, "me@example.com", "set_on_state", ("house",))])
+
+    def test_a_new_account_logged_in_meanwhile_gets_no_write_at_all(self):
+        def switch():
+            self.broker.settings[("gemstone", "gemstone_email")] = OTHER
+            self.other_login()
+
+        fired = self.at_dispatch(switch)
+        self.assertEqual(self.send(self.keys["house"], "power", False), ("refused", "connector_changed"))
+        self.assertEqual(fired, [1])
+        self.assertIn(OTHER, self.logins)  # the other operation did log in as the new account ...
+        self.assertEqual(self.sent_by, [])  # ... and nothing was written, through either client
+        self.assertEqual(self.vendor.writes, [])
+
+    def test_the_send_by_time_is_checked_at_the_write_itself(self):
+        real = ap.preflight
+        late = []
+
+        def preflight(cmd):
+            out = real(cmd)
+            if out is None:  # passed: the clock runs out between the permit and the write
+                late.append(patch.object(ap, "_clock", lambda: cmd.send_by + 1))
+                late[-1].start()
+            return out
+
+        try:
+            with patch.object(ap, "preflight", preflight):
+                state, _ = self.send(self.keys["house"], "power", False)
+        finally:
+            for p in late:
+                p.stop()
+        self.assertEqual(len(late), 1)
+        self.assertEqual(self.sent_by, [])
+        self.assertNotEqual(state, "observed")
+
+    def test_a_poll_is_fenced_on_its_account(self):
+        """The account changes while a poll reads: its results are dropped, nothing reported or written."""
+        apply.set_until(["house"], "20:00", admin=True, now=self.local(19))  # due: an automation would write
+        patch.object(worker, "_automate", _AUTOMATE).start()
+        self.hub.reports.clear()
+        cloud.forget()
+        real = self.fake.devices
+        mine = cloud.account_hash(("me@example.com", ""))
+        theirs = cloud.account_hash((OTHER, ""))
+        before = snapshot.registrations()
+
+        async def devices(homegroup_id=None):
+            self.broker.settings[("gemstone", "gemstone_email")] = OTHER
+            return await real(homegroup_id)
+
+        self.fake.devices = devices
+        self.assertEqual(worker.tick(now=self.local(20, 1)), {})
+        self.assertEqual([r for r in self.hub.reports if r["op"] in ("report", "register", "signal")], [])
+        self.assertEqual(self.sent_by, [])
+        self.assertEqual(snapshot.registrations(), before)
+        self.assertNotIn(OTHER, self.logins)
+        keys = list(cloud._cache)
+        self.assertTrue(any(k.startswith(mine + "|") for k in keys))
+        self.assertFalse(any(k.startswith(theirs + "|") for k in keys), keys)
+        self.assertIn("house", core.until_rules())  # not enforced under the new account
+
+    def test_an_account_change_during_the_automations_writes_nothing(self):
+        apply.set_until(["house"], "20:00", admin=True, now=self.local(19))
+        patch.object(worker, "_automate", _AUTOMATE).start()
+        real = apply.enforce_until
+
+        def enforce(now=None, *, allowed=None):
+            self.broker.settings[("gemstone", "gemstone_email")] = OTHER
+            return real(now, allowed=allowed)
+
+        patch.object(apply, "enforce_until", enforce).start()
+        self.hub.reports.clear()
+        worker.tick(now=self.local(20, 1))
+        self.assertEqual(self.sent_by, [])
+        self.assertFalse(any(r.get("cause") == "connector_schedule" for r in self.hub.reports))
+
+    def test_the_writer_touches_only_the_timers_it_checked(self):
+        """A timer joins the schedule in the Gemstone app after the edit was checked: it isn't touched."""
+        self.fake.add_timer("t-house", "house")
+        cloud.forget()
+        sched = core.schedules()[0]
+        self.assertEqual(sched["lights"], ["house"])
+        real = core.check_save
+
+        def check_save(body, *a, **kw):
+            out = real(body, *a, **kw)
+            self.fake.add_timer("t-tub", "tub")  # same timer data: the same schedule, if read again
+            cloud.forget("timers")
+            return out
+
+        value = {"op": "save", "schedule": {"id": sched["id"], "name": "Renamed", "lights": ["house"],
+                                            "design": "p-ours", "repeat": "daily", "days": [], "on": "sunset",
+                                            "on_offset": -30, "off": "22:00"}}
+        with patch.object(core, "check_save", check_save):
+            state, reason = self.send(self.keys["house"], "gemstone_timer_edit", value)
+        self.assertIn(state, ("dispatched", "observed"), reason)
+        self.assertEqual([w[2] for w in self.sent_by], ["update_timer"])
+        self.assertEqual(self.fake.ops("update_timer"), [("house", "t-house")])
+        self.assertNotIn("tub", {a[0] for op in ("delete_timer", "update_timer", "create_timer")
+                                 for a in self.fake.ops(op)})
+        self.assertIn("t-tub", self.fake.timers)
+
+    def test_a_write_outside_the_checked_targets_is_not_sent(self):
+        async def off(client):
+            await client.set_on_state("tub", False)
+
+        with cloud.operation() as op:
+            op.resolve({"house": None})
+            with self.assertRaises(cloud.OutsideTargets):
+                send.write(off, cid="tub")
+            with self.assertRaises(RuntimeError):
+                op.resolve({"tub": None})  # set once
+        self.assertEqual(self.sent_by, [])
+
+    def test_a_schedule_edit_that_stops_partway_says_which_part(self):
+        self.fake.seed_wife()
+        cloud.forget()
+        sched = core.schedules()[0]
+        real = self.fake.update_timer
+
+        async def update_timer(timer):
+            if timer.assignee_id == "tub":
+                raise ConnectionResetError("reply lost")
+            return await real(timer)
+
+        self.fake.update_timer = update_timer
+        value = {"op": "save", "schedule": {"id": sched["id"], "name": "Renamed", "lights": ["house", "tub"],
+                                            "design": "p-ours", "repeat": "daily", "days": [], "on": "sunset",
+                                            "on_offset": -30, "off": "22:00"}}
+        state, _ = self.send(self.keys["house"], "gemstone_timer_edit", value)
+        self.assertNotIn(state, ("observed", "refused"))
+        command_id = list(self.hub.commands)[-1]
+        self.assertEqual(core.partial(command_id), "Changed on House. Hot Tub may not have changed.")
+        from gemstone import views
+        out = views.result(self.hub.status(command_id))
+        self.assertEqual(out["text"]["detail"], "Changed on House. Hot Tub may not have changed.")
+
+    def test_outside_an_operation_nothing_reaches_the_cloud(self):
+        async def fn(client):
+            return 1
+
+        def bare():
+            out = []
+            for call in (lambda: cloud.read("x", 0, fn), lambda: cloud.write(fn), lambda: cloud.current()):
+                try:
+                    call()
+                    out.append("ran")
+                except cloud.NoOperation:
+                    out.append("refused")
+            return out
+
+        res = []
+        th = threading.Thread(target=lambda: res.append(bare()))  # a new thread has no operation
+        th.start()
+        th.join()
+        self.assertEqual(res, [["refused"] * 3])
+        self.assertEqual(self.sent_by, [])
+
+
+class GuestRuleRaceTests(ConnectorCase):
+    """Armed rules change atomically per controller, and the worker clears only the rule it enforced."""
+
+    def two_guests(self):
+        out = []
+
+        def guest(cid):
+            with cloud.operation():
+                apply.power([cid], True, admin=False, now=self.local(19))
+            out.append(cid)
+
+        threads = [threading.Thread(target=guest, args=(cid,)) for cid in ("house", "tub")]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(10)
+        return out
+
+    def racing_reads(self):
+        """Both commands read the rules before either saves, if nothing stops them."""
+        gate = threading.Barrier(2, timeout=0.5)
+        real = core.until_rules
+
+        def until_rules():
+            out = real()
+            try:
+                gate.wait()
+            except threading.BrokenBarrierError:
+                pass
+            return out
+
+        patch.object(core, "until_rules", until_rules).start()
+
+    def test_two_concurrent_guest_commands_on_different_controllers_both_keep_their_deadline(self):
+        self.racing_reads()
+        self.assertEqual(sorted(self.two_guests()), ["house", "tub"])
+        patch.stopall()
+        rules = app_state("gemstone").get("until")["lights"]
+        self.assertEqual(sorted(rules), ["house", "tub"])
+        self.assertTrue(all(r["guest"] and r["rule"] for r in rules.values()))
+
+    def test_negative_control_without_the_lock_one_deadline_is_lost(self):
+        import contextlib
+        self.racing_reads()
+        with patch.object(core, "rules_lock", contextlib.nullcontext()):
+            self.two_guests()
+        patch.stopall()
+        self.assertEqual(len(app_state("gemstone").get("until")["lights"]), 1)
+
+    def test_the_worker_doesnt_clear_a_rule_armed_while_it_enforced_the_old_one(self):
+        apply.set_until(["house"], "20:00", admin=True, now=self.local(19))
+        old = core.until_rules()["house"]["rule"]
+        real = send.write
+
+        def write(fn, **kw):
+            # A guest command arms a new time for the same lights while the worker's write is out.
+            core.change_until(lambda r: r.__setitem__("house", core.new_rule(self.local(21, 30), self.local(20, 1),
+                                                                                 guest=True)))
+            return real(fn, **kw)
+
+        with patch.object(apply.send, "write", write):
+            self.assertEqual(apply.enforce_until(self.local(20, 1)), ["house"])
+        rule = core.until_rules()["house"]
+        self.assertNotEqual(rule["rule"], old)
+        self.assertEqual(rule["at"], self.local(21, 30).isoformat())
+
+    def test_the_worker_skips_a_rule_re_armed_before_its_write(self):
+        apply.set_until(["house"], "20:00", admin=True, now=self.local(19))
+        real = core.until_rules
+        calls = []
+
+        def until_rules():
+            out = real()
+            calls.append(1)
+            if len(calls) == 1:  # after the worker's first look, before its write
+                core.change_until(lambda r: r.__setitem__("house", core.new_rule(
+                    self.local(21, 30), self.local(20, 1), guest=True)))
+            return out
+
+        with patch.object(apply, "until_rules", until_rules):
+            self.assertEqual(apply.enforce_until(self.local(20, 1)), [])
+        self.assertEqual(self.fake.ops("on"), [])
+        self.assertEqual(core.until_rules()["house"]["at"], self.local(21, 30).isoformat())
+
+    def test_lights_off_tonight_expiry_clears_only_the_night_it_saw(self):
+        apply.set_dark(True, self.local(19), allowed={"house"})
+        seen = core.dark()
+        apply.set_dark(True, self.local(19, 5), allowed={"tub"})  # a new value (both lights)
+        self.assertFalse(core.clear_dark_if(seen["rule"]))
+        self.assertEqual(core.dark()["ids"], ["house", "tub"])
+
+
 class SourceTests(TestCase):
     def calls(self, path):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -526,6 +853,59 @@ class SourceTests(TestCase):
                 self.assertNotIn("cloud.write", calls, rel)
             if path.name not in writers or path.parent.name != "connector":
                 self.assertNotIn("send.write", calls, rel)
+
+    BANNED = {"GemstoneClient", "aiohttp", "client_factory", "_default_factory", "_loop", "_Loop", "Operation",
+              "_client", "_relogin", "_send", "_call", "_client_now", "_set"}
+    # Operation's private methods are banned as attributes (op._set); other modules may use the same bare name.
+    ATTR_ONLY = {"_send", "_call", "_set"}
+
+    def reaches_vendor(self, source):
+        """Lines that hold a client, log in or build an operation outside ``cloud.Operation``."""
+        found = []
+        for node in ast.walk(ast.parse(source)):
+            used = None
+            if isinstance(node, ast.Attribute) and node.attr in self.BANNED:
+                used = node.attr
+            elif isinstance(node, ast.Name) and node.id in self.BANNED - self.ATTR_ONLY:
+                used = node.id
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                mods = [node.module or ""] if isinstance(node, ast.ImportFrom) else [n.name for n in node.names]
+                if any(m.split(".")[0] == "aiohttp" for m in mods) or {n.name for n in node.names} & self.BANNED:
+                    used = "import " + ",".join(mods)
+            if used:
+                found.append(f"{node.lineno} {used}")
+        return found
+
+    def test_only_the_operation_reaches_the_vendor_client(self):
+        """Every vendor read and write goes through ``cloud.Operation``: nothing else holds a client,
+        logs in, or builds an operation of its own (``cloud.operation()`` opens one)."""
+        found = []
+        for path in sorted(PACKAGE.rglob("*.py")):
+            rel = path.relative_to(PACKAGE).as_posix()
+            if "tests" in path.parts or rel == "connector/cloud.py":
+                continue
+            found += [f"{rel}:{f}" for f in self.reaches_vendor(path.read_text(encoding="utf-8"))]
+        self.assertEqual(found, [], "these reach the vendor client outside cloud.Operation")
+
+    def test_negative_control_the_guard_flags_a_side_door(self):
+        for src in ("cloud._loop.run(fn(None))", "c = cloud.client_factory", "from pygemstone import GemstoneClient",
+                    "import aiohttp", "op = cloud.Operation(creds)", "cloud.current()._client.set_on_state('h', 1)",
+                    "cloud.current()._set('_targets', {})", "cloud.current()._send('h', 'x', fn)"):
+            with self.subTest(src=src):
+                self.assertTrue(self.reaches_vendor(src))
+        self.assertEqual(self.reaches_vendor("from pygemstone import Timer\ncloud.read('k', 1, fn)"), [])
+        # an unrelated local helper with the same bare name is not a side door
+        self.assertEqual(self.reaches_vendor("def _set(a, m):\n    return a\nRUNNERS = {'x': _set}"), [])
+
+    def test_an_operation_is_fixed_once_opened(self):
+        op = cloud.Operation(("me@example.com", "pw"), send_by=5.0)
+        for name, value in (("creds", ("x", "y")), ("account", "x"), ("send_by", None), ("_client", object())):
+            with self.subTest(name=name), self.assertRaises(AttributeError):
+                setattr(op, name, value)
+        op.resolve({"house"})
+        with self.assertRaises(RuntimeError):
+            op.resolve({"tub"})
+        self.assertEqual(op.creds, ("me@example.com", "pw"))
 
     def test_the_page_has_no_way_to_write_the_lights(self):
         from gemstone import views
