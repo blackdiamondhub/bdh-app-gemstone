@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0b2
+
+- The background worker survives any error in a poll (for example the hub restarting while the
+  app reads its saved account). Before, one such error stopped Gemstone from finding and reporting
+  its lights until the app was restarted.
+
 ## 0.3.0b1
 
 - Gemstone is now a hub connector (`lights/1` + the `gemstone` extension). Controllers are

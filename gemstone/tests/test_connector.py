@@ -16,6 +16,7 @@ import threading
 from unittest.mock import patch
 
 from bdh_sdk import appliances as ap
+from bdh_sdk.rpc import BrokerError
 from bdh_sdk.storage import app_state
 from bdh_sdk.testing import ExecuteHarness, FakeAppliances, VendorDouble
 from django.test import TestCase
@@ -1492,3 +1493,123 @@ class SourceTests(TestCase):
             self.assertNotIn(f"connector import {name}", src)
             self.assertNotRegex(src, rf"\b{name}\.(play|power|brightness|set_|live|undo|save_schedule)")
         self.assertEqual(ap.contract(contract.ID).extends, "lights/1")
+
+
+class _InstantWake:
+    """The worker's wake event, without the waits: the loop runs poll after poll at once."""
+
+    def wait(self, timeout=None):
+        return True
+
+    def clear(self):
+        pass
+
+    def set(self):
+        pass
+
+
+class WorkerSurvivesEveryPollFailureTests(TestCase):
+    """A poll that raises, at any step, never ends the worker thread: the next poll still runs.
+
+    On a hub, a restart of the broker made ``cloud.saved_credentials`` raise ``BrokerError`` while
+    ``cloud.operation()`` was being entered, outside every try in ``tick``; the thread died and the
+    connector stopped registering and reporting until the app was restarted.
+    """
+
+    POLLS = 3
+
+    def _broker_down(*args, **kwargs):
+        raise BrokerError("broker connection failed after connecting: RemoteDisconnected", "unavailable",
+                          maybe_sent=True)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    # Every step of tick(), including the ones outside its own try blocks.
+    STEPS = (
+        ("legacy rules", "drop_legacy_rules", _boom),
+        ("credentials read (broker down)", "cloud.saved_credentials", _broker_down),
+        ("operation enter", "cloud.operation", _boom),
+        ("sync", "sync_once", _broker_down),
+        ("automations", "_automate", _boom),
+        ("cleanup", "run_cleanup", _boom),
+        ("outside plays", "core.note_outside_plays", _boom),
+    )
+
+    def _target(self, dotted):
+        owner, _, name = dotted.rpartition(".")
+        return ({"": worker, "cloud": cloud, "core": core}[owner], name)
+
+    def _run_loop(self, loop_body=None):
+        """Run worker._run in a thread for POLLS polls; return (polls run, uncaught errors)."""
+        stop = threading.Event()
+        polls, died = [], []
+        real_tick = worker.tick
+
+        def tick(*args, **kwargs):
+            polls.append(1)
+            if len(polls) >= self.POLLS:
+                stop.set()
+            return real_tick(*args, **kwargs)
+
+        def hook(args):
+            died.append(args.exc_type)
+            stop.set()
+
+        self.reached = {}
+
+        def failing(dotted, fn):
+            def run(*args, **kwargs):
+                self.reached[dotted] = self.reached.get(dotted, 0) + 1
+                return fn(*args, **kwargs)
+            return run
+
+        stack = contextlib.ExitStack()
+        # A healthy poll first: a saved account, one controller, every later step a no-op.
+        stack.enter_context(patch.object(worker, "_wake", _InstantWake()))
+        stack.enter_context(patch.object(worker, "tick", tick))
+        stack.enter_context(patch.object(cloud, "saved_credentials", lambda: ("a@example.com", "pw")))
+        stack.enter_context(patch.object(worker, "drop_legacy_rules", lambda: None))
+        stack.enter_context(patch.object(worker, "sync_once", lambda now=None: {"house": object()}))
+        stack.enter_context(patch.object(worker, "_automate", lambda connected, now=None: []))
+        stack.enter_context(patch.object(worker, "run_cleanup", lambda now=None: None))
+        stack.enter_context(patch.object(core, "note_outside_plays", lambda now=None: None))
+        stack.enter_context(patch.object(threading, "excepthook", hook))
+        if loop_body is not None:
+            stack.enter_context(patch.object(worker, "_guarded_tick", loop_body))
+        with stack:
+            for dotted, fn in self._failing:
+                stack.enter_context(patch.object(*self._target(dotted), failing(dotted, fn)))
+            t = threading.Thread(target=worker._run, args=(stop,), daemon=True)
+            t.start()
+            t.join(10)
+            self.assertFalse(t.is_alive(), "the worker loop never stopped")
+        return len(polls), died
+
+    def test_every_step_that_raises_leaves_the_loop_running(self):
+        for label, dotted, fn in self.STEPS:
+            with self.subTest(step=label):
+                self._failing = [(dotted, fn)]
+                polls, died = self._run_loop()
+                self.assertEqual(died, [], f"{label}: the worker thread died")
+                self.assertEqual(polls, self.POLLS, f"{label}: the next poll didn't run")
+                self.assertEqual(self.reached.get(dotted), self.POLLS, f"{label}: the step never ran")
+
+    def test_every_step_raising_at_once_still_polls_again(self):
+        self._failing = [(dotted, fn) for _, dotted, fn in self.STEPS]
+        polls, died = self._run_loop()
+        self.assertEqual((polls, died), (self.POLLS, []))
+
+    def test_negative_control_an_unguarded_loop_dies_on_the_broker_error(self):
+        self._failing = [("cloud.saved_credentials", self.STEPS[1][2])]
+        polls, died = self._run_loop(loop_body=lambda: worker.tick())
+        self.assertEqual(polls, 1)
+        self.assertEqual(died, [BrokerError])
+
+    def test_the_failure_is_logged_by_type_only(self):
+        self._failing = [("cloud.saved_credentials", self.STEPS[1][2])]
+        with self.assertLogs("gemstone", level="ERROR") as logs:
+            self._run_loop()
+        text = "\n".join(logs.output)
+        self.assertIn("BrokerError", text)
+        self.assertNotIn("RemoteDisconnected", text)
