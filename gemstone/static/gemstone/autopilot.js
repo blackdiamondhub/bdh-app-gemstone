@@ -46,13 +46,12 @@
     render();
     chain = chain.then(async () => {
       try {
-        const r = await fetch(API, { method: 'POST', credentials: 'same-origin',
-          headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/json', 'Accept': 'application/json' },
-          body: JSON.stringify(body) });
-        let j = {};
-        try { j = await r.json(); } catch (e) { /* not JSON */ }
-        if (!r.ok) throw new Error(j.error || ('Something went wrong (' + r.status + ')'));
-        A = j.settings;
+        // A hub command to one connected controller; then read back what Gemstone saved.
+        if (!window.GemstoneCmd) throw new Error('Waiting to connect');
+        await window.GemstoneCmd.anchor('gemstone_autopilot', body);
+        const r = await fetch(API, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+        const j = r.ok ? await r.json() : {};
+        if (j.settings) A = j.settings;
         if (msg) toast(msg);
       } catch (e) {
         A = before;
@@ -126,6 +125,16 @@
     if (!list.length) box.appendChild(h('div', 'g-schs', 'No controllers on this account.'));
     list.forEach((c) => {
       const on = A.device_ids.includes(c.id);
+      if (c.connected === false) {
+        // Dimmed and can't be changed until the hub connects it.
+        const b = h('button', 'ap-check idle' + (on ? ' on' : ''));
+        b.disabled = true;
+        b.appendChild(h('span', 'ap-box2', on ? '✓' : ''));
+        b.appendChild(h('span', '', c.name));
+        b.appendChild(h('small', 'ap-idle', 'Not connected'));
+        box.appendChild(b);
+        return;
+      }
       const b = h('button', 'ap-check' + (on ? ' on' : ''));
       b.appendChild(h('span', 'ap-box2', on ? '✓' : ''));
       b.appendChild(h('span', '', c.name));

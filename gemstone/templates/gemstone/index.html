@@ -13,23 +13,15 @@
      data-state-url="{% url 'gemstone_state' %}"
      data-library-url="{% url 'gemstone_library' %}"
      data-ours-url="{% url 'gemstone_ours' %}"
-     data-play-url="{% url 'gemstone_play' %}"
-     data-undo-url="{% url 'gemstone_undo' %}"
-     data-power-url="{% url 'gemstone_power' %}"
-     data-brightness-url="{% url 'gemstone_brightness' %}"
-     data-until-url="{% url 'gemstone_until' %}"
-     data-schedule-url="{% url 'gemstone_schedule' %}"
+     data-command-url="{% url 'gemstone_command' %}"
+     data-command-status-url="{% url 'gemstone_command_status' 'CID' %}"
      data-design-url="{% url 'gemstone_design' %}"
-     data-live-url="{% url 'gemstone_live' %}"
      data-folders-url="{% url 'gemstone_folders' %}"
      data-fav-url="{% url 'gemstone_fav' %}"
      data-design-delete-url="{% url 'gemstone_design_delete' %}"
      data-design-restore-url="{% url 'gemstone_design_restore' %}"
      data-photo-url="{% url 'gemstone_photo' 'CID' %}"{% if state.admin %}
      data-plan-url="{% url 'gemstone_plan' %}"
-     data-schedule-save-url="{% url 'gemstone_schedule_save' %}"
-     data-schedule-toggle-url="{% url 'gemstone_schedule_toggle' %}"
-     data-schedule-delete-url="{% url 'gemstone_schedule_delete' %}"
      data-autopilot-api-url="{% url 'gemstone_autopilot_api' %}"{% endif %}>
   {% csrf_token %}
   <nav class="gs-rail" id="gs-rail">
@@ -51,10 +43,12 @@
 
     <!-- Tonight -->
     <section class="pg" id="v-tonight" hidden>
+      <!-- Lights the hub hasn't connected yet: shown on Tonight, where their controls are. -->
+      <div class="gs-wait" id="gs-wait" role="status" hidden><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><span id="gs-wait-text"></span></div>
       <div class="hero" id="t-hero">
         <button class="g-lights" data-lights aria-pressed="false" aria-label="Lights: preview or live">💡 Lights<span class="g-st">PREVIEW</span><span class="g-sw"></span></button>
         <div class="dev m gs-float" data-chips></div>
-        <div class="stat"><div class="a" id="t-a">Now playing</div><div class="b" id="t-name">—</div><div class="c" id="t-sub"></div></div>
+        <div class="stat"><div class="a" id="t-a">Now playing</div><div class="b" id="t-name">—</div><div class="c" id="t-sub"></div><div class="t-res" id="t-res" role="status" aria-live="polite" hidden><b></b><span></span></div></div>
         <div class="insets" id="t-insets"></div>
       </div>
       <div class="band">

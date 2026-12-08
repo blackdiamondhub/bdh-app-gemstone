@@ -20,7 +20,42 @@ from pygemstone.models import (Device, DeviceState, DownloadablePattern, EventCa
 
 from bdh_sdk import INFO, ON, WARN, secrets
 from bdh_sdk.testing import FakeBroker, assert_plugin_importable
-from gemstone import cloud, homepage, layout, service, stylize, worker
+from gemstone import homepage, layout, stylize
+from gemstone.connector import apply, cloud, core, library, snapshot, vendor_config, worker, write
+
+# The 0.2 "service" module is split across the connector: the writers (apply, vendor_config,
+# library) and the reads (core). Tests read through this view; patches go to the module itself
+# (patch_all) since each module binds what it imports.
+_PARTS = (apply, vendor_config, library, core)
+
+
+class _Service:
+    """Each call runs in the test's operation, or (another thread) one of its own, like a page request."""
+
+    def __getattr__(self, name):
+        for mod in _PARTS:
+            if hasattr(mod, name):
+                fn = getattr(mod, name)
+                if not callable(fn) or isinstance(fn, type):
+                    return fn
+
+                def run(*args, **kwargs):
+                    if cloud.active() is not None:
+                        return fn(*args, **kwargs)
+                    with cloud.operation():
+                        return fn(*args, **kwargs)
+                return run
+        raise AttributeError(name)
+
+
+service = _Service()
+
+
+def patch_all(name, value=None, **kw):
+    """Patch ``name`` in every connector module that has it; started, stopped by patch.stopall."""
+    for mod in _PARTS + (worker, write):
+        if name in vars(mod):
+            patch.object(mod, name, value, **kw).start() if value is not None else patch.object(mod, name, **kw).start()
 
 UTC = dt.timezone.utc
 NOW = dt.datetime(2026, 11, 21, 18, 0, tzinfo=UTC)
@@ -253,6 +288,15 @@ class Fresh:
         self.addCleanup(patch.stopall)
         cloud.reset()
         self.addCleanup(cloud.reset)
+        snapshot.clear()
+        self.addCleanup(snapshot.clear)
+        worker.reset()
+        self.addCleanup(worker.reset)
+        # The test runs as one operation on the saved account (a page request would); commands
+        # and polls open their own. A test that changes the account opens a new one to use it.
+        self.op = cloud.operation()
+        self.op.__enter__()
+        self.addCleanup(self.op.__exit__, None, None, None)
         self.media = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.media, True)
         media = override_settings(MEDIA_ROOT=self.media)
@@ -268,9 +312,10 @@ class CloudTests(Fresh, SimpleTestCase):
         self.assertEqual(cloud.credentials(), ("me@example.com", "pw"))
         self.assertTrue(cloud.configured())
         secrets.delete("gemstone_password", app="gemstone")
-        self.assertFalse(cloud.configured())
-        with self.assertRaises(cloud.NotConfigured):
-            service.controllers()
+        with cloud.operation():  # the next request or poll reads the settings again
+            self.assertFalse(cloud.configured())
+            with self.assertRaises(cloud.NotConfigured):
+                service.controllers()
 
     def test_reads_are_cached(self):
         service.controllers()
@@ -307,37 +352,38 @@ class ServiceTests(Fresh, TestCase):
             service.check_ids([])
 
     def test_play_applies_to_every_selected_controller_and_undoes(self):
-        out = service.play(["house", "tub"], {"kind": "solid", "color": "#ff0000", "name": "Red"})
+        out = service.play(["house", "tub"], {"kind": "solid", "color": "#ff0000", "name": "Red"}, admin=True)
         self.assertEqual(out["on"], "House + Hot Tub")
         self.assertEqual([a[0] for a in self.fake.ops("play")], ["house", "tub"])
         self.assertEqual(self.fake.states["tub"]["pattern"]["colors"], [0xFF])
-        service.undo(out["undo"])
+        self.fake.writes.clear()
+        service.undo(out["undo"], admin=True)
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Warm white")
-        self.assertEqual(self.fake.states["tub"]["pattern"]["name"], "Blue")
         self.assertFalse(self.fake.states["tub"]["onState"])
+        # One write per controller: what it played (it was on), or off (it was off).
+        self.assertEqual([(w[0], w[1][0]) for w in self.fake.writes], [("play", "house"), ("on", "tub")])
         with self.assertRaises(service.Invalid):
-            service.undo(out["undo"])
+            service.undo(out["undo"], admin=True)
 
     def test_show_on_house_try_reverts_to_what_was_playing(self):
         """Create's "Show on house" must be undoable back to the old pattern, and off stays off."""
         spec = {"colors": ["#ff0000"], "animation": "chase", "name": "Mine"}
-        out = service.live(["house", "tub"], spec, start=True)
+        out = service.live(["house", "tub"], spec, start=True, admin=True)
         self.assertIn("undo", out)
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Mine")
         self.assertTrue(self.fake.states["tub"]["onState"])
         # Later edits during the try don't take a new snapshot (that would undo to the design).
-        self.assertNotIn("undo", service.live(["house", "tub"], dict(spec, colors=["#00ff00"])))
-        service.undo(out["undo"])
+        self.assertNotIn("undo", service.live(["house", "tub"], dict(spec, colors=["#00ff00"]), admin=True))
+        service.undo(out["undo"], admin=True)
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Warm white")
-        self.assertEqual(self.fake.states["tub"]["pattern"]["name"], "Blue")
         self.assertFalse(self.fake.states["tub"]["onState"])
 
     def test_play_saved_and_library_patterns_by_id(self):
-        service.play(["tub"], {"id": "p-lib"})
-        service.play(["house"], {"id": "p-ours"})
+        service.play(["tub"], {"id": "p-lib"}, admin=True)
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         self.assertEqual(self.fake.ops("play"), [("tub", "Candy cane"), ("house", "Sunset")])
         with self.assertRaises(service.Invalid):
-            service.play(["house"], {"id": "p-unknown"})
+            service.play(["house"], {"id": "p-unknown"}, admin=True)
 
     def test_library_and_ours(self):
         lib = service.library()
@@ -350,9 +396,9 @@ class ServiceTests(Fresh, TestCase):
     def test_plays_are_counted_per_pattern(self):
         """Groups sort by what this hub has played; "Recently played" lists the latest."""
         self.assertEqual(service.plays(), {})
-        service.play(["tub"], {"id": "p-lib"})
-        service.play(["house"], {"id": "p-lib"})
-        service.play(["house"], {"id": "p-ours"})
+        service.play(["tub"], {"id": "p-lib"}, admin=True)
+        service.play(["house"], {"id": "p-lib"}, admin=True)
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         got = service.plays()
         self.assertEqual((got["p-lib"]["n"], got["p-ours"]["n"]), (2, 1))
         self.assertGreaterEqual(got["p-ours"]["at"], got["p-lib"]["at"])
@@ -369,19 +415,19 @@ class ServiceTests(Fresh, TestCase):
         self.assertIn(f"p{service.PLAYS_KEEP + 4}", got)
 
     def test_brightness_replays_current_pattern(self):
-        out = service.brightness(["house", "tub"], 50)
+        out = service.brightness(["house", "tub"], 50, admin=True)
         self.assertEqual(out["brightness"], 128)
         self.assertEqual(self.fake.states["house"]["pattern"]["brightness"], 128)
         self.assertEqual(out["changed"], ["house"])
 
     def test_brightness_never_turns_lights_on(self):
         """The slider replayed the pattern on every selected light, turning on ones that were off."""
-        service.brightness(["house", "tub"], 30)
+        service.brightness(["house", "tub"], 30, admin=True)
         self.assertFalse(self.fake.states["tub"]["onState"])
         self.assertEqual([a[0] for a in self.fake.ops("play")], ["house"])
         self.fake.states["house"]["onState"] = False
         cloud.forget("state:")
-        self.assertEqual(service.brightness(["house", "tub"], 60)["changed"], [])
+        self.assertEqual(service.brightness(["house", "tub"], 60, admin=True)["changed"], [])
         self.assertEqual(len(self.fake.ops("play")), 1)
 
     def test_colour_round_trip(self):
@@ -442,7 +488,7 @@ class ServiceTests(Fresh, TestCase):
 
     def test_outside_plays_ignore_hub_plays_and_lights_off(self):
         service.note_outside_plays(NOW)
-        service.play(["house"], {"id": "p-ours"})
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         cloud.forget("state:")
         self.assertEqual(service.note_outside_plays(NOW), [])
         self.assertEqual(service.plays()["p-ours"]["n"], 1)
@@ -540,6 +586,12 @@ class ServiceTests(Fresh, TestCase):
         self.assertEqual(service.until()["ids"], ["tub"])
 
 class WorkerTests(Fresh, TestCase):
+    def connect(self, *ids):
+        keys = {cid: f"k-{cid}" for cid in ids}
+        patch.object(worker, "sync_once", lambda now=None: dict(keys)).start()
+        self.reports = []
+        patch.object(worker, "report", lambda key, cid, *a, **kw: self.reports.append((key, cid, kw.get("cause")))).start()
+
     def test_cleanup_runs_daily(self):
         self.fake.folders_.append(Folder.from_api({"folderId": "f-guest", "name": "Guest designs"}))
         self.fake.fps.append(self.fake._fp("f-guest", pat("g-old", "Old"), NOW - dt.timedelta(days=40)))
@@ -550,20 +602,42 @@ class WorkerTests(Fresh, TestCase):
 
     def test_cleanup_skipped_when_not_configured(self):
         secrets.delete("gemstone_password", app="gemstone")
-        self.assertIsNone(worker.run_cleanup(NOW))
+        with cloud.operation():  # the next poll reads the account again
+            self.assertIsNone(worker.run_cleanup(NOW))
 
     def test_tick_keeps_the_lights_off_tonight(self):
+        self.connect("house", "tub")
         service.set_dark(True, now=self.local(19))
         self.fake.states["house"]["onState"] = True
         cloud.forget("state:")
         worker.tick(self.local(20))
         self.assertFalse(self.fake.states["house"]["onState"])
+        self.assertIn(("k-house", "house", "connector_schedule"), self.reports)
 
     def test_tick_turns_autopilot_lights_off_after_its_off_time(self):
+        self.connect("house", "tub")
         self.fake.states["house"]["onState"] = True
         cloud.forget("state:")
         worker.tick(self.local(21, 5))
         self.assertFalse(self.fake.states["house"]["onState"])
+
+    def test_automations_leave_lights_that_arent_connected_alone(self):
+        # Before Connect (or after the hub drops it) the connector changes nothing on its own.
+        service.set_dark(True, now=self.local(19))
+        self.fake.states["house"]["onState"] = True
+        self.fake.states["tub"]["onState"] = True
+        cloud.forget("state:")
+        self.fake.writes.clear()
+        self.connect("tub")
+        worker.tick(self.local(20))
+        self.assertTrue(self.fake.states["house"]["onState"])
+        self.assertFalse(self.fake.states["tub"]["onState"])
+        self.connect()
+        self.fake.states["tub"]["onState"] = True
+        cloud.forget("state:")
+        self.fake.writes.clear()
+        worker.tick(self.local(21, 5))
+        self.assertEqual(self.fake.writes, [])
 
     def test_tick_counts_designs_started_elsewhere(self):
         worker.tick(self.local(12))
@@ -573,10 +647,13 @@ class WorkerTests(Fresh, TestCase):
         self.assertIn("p-ios", service.plays())
 
     def test_should_start(self):
-        self.assertTrue(worker.should_start(["/x/bdh_sdk/runtime/__main__.py"]))
-        self.assertFalse(worker.should_start(["manage.py", "test"]))
-        with patch.dict("os.environ", {"BDH_GEMSTONE_WORKER": "0"}):
-            self.assertFalse(worker.should_start(["/x/bdh_sdk/runtime/__main__.py"]))
+        # Only inside the app's own container (BDH_APP_ID), never in tests or hub_smoke.
+        with patch.dict("os.environ", {"BDH_APP_ID": "gemstone"}):
+            self.assertTrue(worker.should_start())
+            with patch.dict("os.environ", {"BDH_GEMSTONE_WORKER": "0"}):
+                self.assertFalse(worker.should_start())
+        with patch.dict("os.environ", {"BDH_APP_ID": "petkit"}):
+            self.assertFalse(worker.should_start())
 
 
 class AutopilotBackstopTests(Fresh, TestCase):
@@ -593,16 +670,16 @@ class AutopilotBackstopTests(Fresh, TestCase):
 
     def test_whatever_was_sent_in_the_evening_goes_off(self):
         sends = {
-            "play": lambda: service.play(["house"], {"kind": "solid", "color": "#00ff00"}),
-            "live": lambda: service.live(["house"], {"colors": ["#ff0000"], "animation": "starry"}),
-            "brightness": lambda: service.brightness(["house"], 40),
+            "play": lambda: service.play(["house"], {"kind": "solid", "color": "#00ff00"}, admin=True),
+            "live": lambda: service.live(["house"], {"colors": ["#ff0000"], "animation": "starry"}, admin=True),
+            "brightness": lambda: service.brightness(["house"], 40, admin=True),
             "power": lambda: service.power(["house"], True, admin=True),
             "guest power": lambda: service.power(["house"], True, admin=False, now=self.local(19)),
         }
         for day, (name, send) in enumerate(sends.items()):
             with self.subTest(name):
                 self.turn_on("house")
-                service._drop_until(["house"])
+                service.set_until(["house"], "", admin=True)
                 send()
                 cloud.forget("state:")
                 night = self.local(21, 10) + dt.timedelta(days=day)
@@ -674,10 +751,17 @@ class ActivityTests(Fresh, TestCase):
         return self.client.post(reverse(name), body, content_type="application/json")
 
     def test_every_command_is_logged_with_who_sent_it(self):
-        self.post("gemstone_play", {"ids": ["house", "tub"], "pattern": {"kind": "solid", "color": "#00ff00"}})
-        self.post("gemstone_power", {"ids": ["tub"], "on": False})
-        with patch("gemstone.views.is_admin", return_value=True):
-            self.post("gemstone_brightness", {"ids": ["house"], "brightness": 40})
+        tok = core.actor.set("guest")
+        try:
+            service.play(["house", "tub"], {"kind": "solid", "color": "#00ff00"}, admin=True)
+            service.power(["tub"], False, admin=False)
+        finally:
+            core.actor.reset(tok)
+        tok = core.actor.set("admin")
+        try:
+            service.brightness(["house"], 40, admin=True)
+        finally:
+            core.actor.reset(tok)
         got = [(e["action"], e["ids"], e.get("by")) for e in service.activity()]
         self.assertEqual(got, [("brightness", ["house"], "admin"), ("off", ["tub"], "guest"),
                                ("play", ["house", "tub"], "guest")])
@@ -685,7 +769,7 @@ class ActivityTests(Fresh, TestCase):
 
     def test_repeats_merge(self):
         for pct in (20, 30, 40):
-            service.brightness(["house"], pct)
+            service.brightness(["house"], pct, admin=True)
         log = service.activity()
         self.assertEqual(len(log), 1)
         self.assertEqual((log[0]["n"], log[0]["level"]), (3, 40))
@@ -700,7 +784,7 @@ class ActivityTests(Fresh, TestCase):
         self.assertEqual(log[0]["ids"], [f"c{service.ACTIVITY_KEEP + 4}"])
 
     def test_never_breaks_the_command(self):
-        with patch.object(service, "app_state", side_effect=RuntimeError("db")):
+        with patch.object(core, "app_state", side_effect=RuntimeError("db")):
             service.log_command("on", ["house"])
 
     def test_endpoint_is_admin_only(self):
@@ -797,7 +881,7 @@ class AutopilotTests(Fresh, TestCase):
         self.assertEqual(service.set_autopilot({"enabled": True}, admin=True)["device_ids"], ["house", "tub"])
 
     def test_lights_off_tonight(self):
-        service.set_schedule(dark_tonight=True, admin=False, now=self.local(19))
+        service.set_dark(True, self.local(19))
         self.assertFalse(self.fake.states["house"]["onState"])
         self.assertEqual(dt.datetime.fromisoformat(service.dark()["until"]),
                          timezone.make_aware(dt.datetime(2026, 11, 22, 6, 0)))
@@ -806,8 +890,11 @@ class AutopilotTests(Fresh, TestCase):
         self.assertTrue(service.enforce_dark(self.local(21)))
         self.assertFalse(self.fake.states["tub"]["onState"])
         self.assertFalse(service.enforce_dark(self.local(22)))
-        # Playing something by hand wins over "lights off tonight".
-        service.play(["house"], {"id": "p-lib"})
+        # Playing something by hand wins over "lights off tonight", per controller (each
+        # hub command is for one controller).
+        service.play(["house"], {"id": "p-lib"}, admin=True)
+        self.assertEqual(service.dark()["ids"], ["tub"])
+        service.play(["tub"], {"id": "p-lib"}, admin=True)
         self.assertIsNone(service.dark())
         service.set_dark(True, now=self.local(19))
         self.assertFalse(service.enforce_dark(timezone.make_aware(dt.datetime(2026, 11, 22, 6, 1))))
@@ -826,7 +913,7 @@ class GuestOffTimeTests(Fresh, TestCase):
     def setUp(self):
         super().setUp()
         self.sun = timezone.make_aware(dt.datetime(2026, 11, 21, 16, 30))
-        patch.object(service, "sunset_today", lambda now=None: self.sun).start()
+        patch_all("sunset_today", lambda now=None: self.sun)
         # The fake cloud's schedule is sunset −15 → on at 16:15, off at 21:00.
 
     def off(self):
@@ -855,7 +942,7 @@ class GuestOffTimeTests(Fresh, TestCase):
         self.assertEqual(self.off(), "16:00")
 
     def test_without_a_location_guests_fall_back_to_after_five(self):
-        patch.object(service, "sunset_today", lambda now=None: None).start()
+        patch_all("sunset_today", lambda now=None: None)
         self.assertIsNone(service.schedule()["on_at"])
         with self.assertRaisesRegex(service.Invalid, "after the lights come on at 17:00"):
             service.set_schedule(off_time="17:00", admin=False)
@@ -876,10 +963,7 @@ class GuestOffTimeTests(Fresh, TestCase):
         service.set_schedule(on_offset=60, admin=True)
         self.assertEqual(self.fake.ops("events_settings")[-1][0]["schedule"]["onOffsetInMinutes"], 60)
 
-    def test_schedule_api_explains_the_rule(self):
-        r = self.client.post(reverse("gemstone_schedule"), {"off_time": "16:00"}, content_type="application/json")
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("after the lights come on at 16:15", r.json()["error"])
+    def test_state_explains_the_rule(self):
         state = self.client.get(reverse("gemstone_state")).json()
         self.assertEqual((state["guest_last"], state["guest_fallback"]), ("22:00", "17:00"))
 
@@ -979,7 +1063,8 @@ class ViewTests(Fresh, TestCase):
         data = self.client.get(reverse("gemstone_state")).json()
         self.assertFalse(data["configured"])
         self.assertEqual(data["controllers"], [])
-        self.assertEqual(self.post("gemstone_play", {"ids": ["house"]}).status_code, 409)
+        self.assertEqual(self.post("gemstone_command", {"cid": "house", "control": "power", "value": True}).status_code,
+                         409)
 
     def test_state_lists_controllers_with_layout(self):
         data = self.client.get(reverse("gemstone_state")).json()
@@ -988,14 +1073,28 @@ class ViewTests(Fresh, TestCase):
         self.assertEqual((house["leds"], house["state"]["on"]), (200, True))
         self.assertNotIn("leds", house["layout"]["runs"][0])
 
-    def test_play_and_errors(self):
-        r = self.post("gemstone_play", {"ids": ["house", "tub"], "pattern": {"kind": "solid", "color": "#00ff00"}})
-        self.assertEqual(r.json()["on"], "House + Hot Tub")
-        self.assertEqual(self.post("gemstone_play", {"ids": ["x"], "pattern": {}}).status_code, 400)
-        self.assertEqual(self.client.get(reverse("gemstone_play")).status_code, 405)
+    def test_the_old_write_endpoints_are_gone(self):
+        for name in ("gemstone_play", "gemstone_power", "gemstone_brightness", "gemstone_until", "gemstone_undo",
+                     "gemstone_schedule", "gemstone_live", "gemstone_schedule_save", "gemstone_schedule_toggle",
+                     "gemstone_schedule_delete"):
+            with self.assertRaises(NoReverseMatch, msg=name):
+                reverse(name)
+        self.assertEqual(self.client.get(reverse("gemstone_command")).status_code, 405)
+        for path in ("play", "power", "brightness", "until", "undo", "schedule", "live", "schedule/save"):
+            self.assertEqual(self.client.post(f"/gemstone/api/{path}/").status_code, 404, path)
+        self.assertEqual(self.client.post(reverse("gemstone_autopilot_api")).status_code, 405)
+
+    def test_command_needs_a_connected_controller_and_a_ticket(self):
+        # Not connected yet: nothing goes to the hub.
+        self.assertEqual(self.post("gemstone_command", {"cid": "house", "control": "power", "value": True}).status_code,
+                         409)
+        snapshot.registered("acct", "house", "connected", "gemstone-house")
+        r = self.post("gemstone_command", {"cid": "house", "control": "power", "value": True})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.fake.writes, [])
 
     def test_ours_includes_play_history(self):
-        self.post("gemstone_play", {"ids": ["house"], "pattern": {"id": "p-ours"}})
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         plays = self.client.get(reverse("gemstone_ours")).json()["plays"]
         self.assertEqual(plays["p-ours"]["n"], 1)
 
@@ -1004,15 +1103,13 @@ class ViewTests(Fresh, TestCase):
         names = [a for _, a in service.ANIMATIONS] + list(service.MORE_ANIMATIONS)
         for anim in names:
             spec = {"colors": ["#ff0000", "#00ff00"], "animation": anim}
-            r = self.post("gemstone_live", {"ids": ["house", "tub"], "pattern": spec})
-            self.assertEqual(r.status_code, 200, (anim, r.content))
-        r = self.post("gemstone_live", {"ids": ["house"], "pattern": {"colors": ["#ff0000"]}, "start": True})
-        self.assertEqual(self.post("gemstone_undo", {"token": r.json()["undo"]}).status_code, 200)
+            service.live(["house", "tub"], spec, admin=True)
+        out = service.live(["house"], {"colors": ["#ff0000"]}, start=True, admin=True)
+        service.undo(out["undo"], admin=True)
         for ref in ({"kind": "solid", "color": "#00ff00", "name": "Green"},
                     {"kind": "solid", "color": service.WARM_HEX},
                     {"kind": "spec", "spec": {"colors": ["#0000ff"], "animation": "chase"}}):
-            r = self.post("gemstone_play", {"ids": ["house"], "pattern": ref})
-            self.assertEqual(r.status_code, 200, (ref, r.content))
+            service.play(["house"], ref, admin=True)
         r = self.post("gemstone_design", {"pattern": {"colors": ["#ff0000"], "animation": "starry"}})
         self.assertEqual(r.status_code, 200, r.content)
         again = self.post("gemstone_design", {"id": r.json()["id"], "pattern": {"colors": ["#00ff00"]}})
@@ -1044,27 +1141,31 @@ class ViewTests(Fresh, TestCase):
         self.assertEqual({f["name"]: f["locked"] for f in folders},
                          {"Our designs": True, "Holidays": True, "Guest designs": False})
 
-    def test_guest_schedule_api(self):
-        self.assertEqual(self.post("gemstone_schedule", {"off_time": "22:30"}).status_code, 400)
-        r = self.post("gemstone_schedule", {"on_offset": -20, "off_time": "22:00"})
-        self.assertEqual((r.json()["schedule"]["on_offset"], r.json()["schedule"]["off_time"]), (-20, "22:00"))
-        self.assertEqual(self.post("gemstone_schedule", {"on_offset": 3}).status_code, 400)
-        r = self.post("gemstone_schedule", {"dark": True})
-        self.assertTrue(r.json()["schedule"]["dark"])
-
     def test_autopilot_is_admin_only(self):
         self.assertEqual(self.client.get(reverse("gemstone_autopilot_api")).status_code, 403)
-        self.assertEqual(self.post("gemstone_autopilot_api", {"brightness": 40}).status_code, 403)
         with patch("gemstone.views.is_admin", return_value=True):
             page = self.client.get(reverse("gemstone_index"))
             self.assertContains(page, 'id="ap"')
             self.assertContains(page, 'data-autopilot-url="/gemstone/api/autopilot/"')
             self.assertEqual(self.client.get(reverse("gemstone_autopilot_api")).status_code, 200)
-            r = self.post("gemstone_autopilot_api", {"schedule": {"off_time": "23:45"}})
-            self.assertEqual(r.json()["settings"]["schedule"]["off_time"], "23:45")
+
+    def test_page_can_follow_a_command_to_its_end(self):
+        page = self.client.get(reverse("gemstone_index"))
+        self.assertContains(page, 'data-command-status-url="/gemstone/api/command/CID/"')
+
+    def test_autopilot_says_which_lights_are_not_connected(self):
+        status = {"house": "connected", "tub": "found"}
+        with patch("gemstone.views.is_admin", return_value=True), \
+                patch("gemstone.views.reads.hub", side_effect=lambda cid: {"key": cid, "status": status.get(cid, "found")}):
+            data = self.client.get(reverse("gemstone_autopilot_api")).json()
+        got = {c["id"]: c["connected"] for c in data["controllers"]}
+        self.assertTrue(got)
+        for cid, connected in got.items():
+            self.assertEqual(connected, status.get(cid) == "connected", cid)
 
     def test_guest_cannot_clear_limit(self):
-        self.assertEqual(self.post("gemstone_until", {"ids": ["house"], "at": ""}).status_code, 403)
+        with self.assertRaises(service.Forbidden):
+            service.set_until(["house"], "", admin=False)
 
     @patch("gemstone.views.is_admin", return_value=True)
     def test_admin_setup(self, _admin):
@@ -1211,7 +1312,7 @@ class ViewTests(Fresh, TestCase):
 
     @patch("gemstone.views.is_admin", return_value=True)
     def test_deleting_the_live_design_leaves_the_lights_alone(self, _admin):
-        self.post("gemstone_play", {"ids": ["house"], "pattern": {"id": "p-ours"}})
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         self.fake.writes.clear()
         self.assertEqual(self.delete("p-ours").status_code, 200)
         self.assertEqual([w[0] for w in self.fake.writes], ["delete_pattern"])
@@ -1247,7 +1348,8 @@ class HomepageTests(Fresh, TestCase):
         cloud.forget()
         self.assertEqual(homepage.status().level, INFO)
         secrets.delete("gemstone_password", app="gemstone")
-        self.assertEqual(homepage.status().level, WARN)
+        with cloud.operation():  # the next request reads the account again
+            self.assertEqual(homepage.status().level, WARN)
 
 
 class PluginTests(SimpleTestCase):
@@ -1347,8 +1449,8 @@ class LightsSwitchTests(SimpleTestCase):
     def test_undo_only_comes_from_a_try(self):
         for gone in ("c-live", "gs-toast-undo"):
             self.assertNotIn(gone, self.html)
-        self.assertEqual(self.js.count("url('undo')"), 1)
-        self.assertIn("token: t.undo", self.js)
+        self.assertEqual(self.js.count("'gemstone_undo'"), 1)
+        self.assertIn("{ of: t.undo }", self.js)
         self.assertIsNone(re.search(r"\bC\.live\b", self.js))
 
     def test_taps_go_through_the_switch(self):
@@ -1546,10 +1648,14 @@ class OptimisticUiTests(SimpleTestCase):
         return self.js[m.end():i]
 
     def test_writes_update_the_screen_before_sending(self):
-        opt = self.body("optimistic")
-        self.assertLess(opt.index("apply()"), opt.index("await "))
+        # The control shows what the user asked for (W, with a spinner and "Sending…") before the request;
+        # the hero changes only once the lights are seen to change (see the result-pill tests in commands.test.js).
+        want = self.body("sendWant")
+        first_await = want.index("await ")
+        for step in ("W = me", "showResult(Core.resultPill('accepted'))", "renderView()", "pending++"):
+            self.assertLess(want.index(step), first_await, step)
         for name in ("play", "setLights"):
-            self.assertIn("optimistic(", self.body(name), name)
+            self.assertIn("sendWant(", self.body(name), name)
         sched = self.body("setSchedule")
         self.assertLess(sched.index("pending++"), sched.index("await "))
 
@@ -1597,15 +1703,25 @@ class PrecedenceTests(SimpleTestCase):
 class ScheduleTests(Fresh, TestCase):
     def setUp(self):
         super().setUp()
-        patch.object(service, "_site", return_value=None).start()  # sunset falls back to 17:00
-        patch.object(service, "_spawn", lambda fn: fn()).start()
-        service._job.clear()
-        self.addCleanup(service._job.clear)
+        patch_all("_site", return_value=None)  # sunset falls back to 17:00
         self.fake.seed_wife()
         self.admin = patch("gemstone.views.is_admin", return_value=True)
 
     def post(self, name, body):
         return self.client.post(reverse(name), body, content_type="application/json")
+
+    def edit(self, value):
+        """What the connector's ``gemstone_timer_edit`` runs; the error text, or None."""
+        patch.object(write, "_connected_ids", lambda: {"house", "tub"}).start()
+        try:
+            with cloud.operation():  # one command, one operation
+                write._timer(value)
+        except core.Invalid as exc:
+            return str(exc)
+        return None
+
+    def save(self, body):
+        return self.edit({"op": "save", "schedule": body})
 
     def as_admin(self):
         self.admin.start()
@@ -1633,8 +1749,7 @@ class ScheduleTests(Fresh, TestCase):
 
     def test_create_on_two_lights_writes_one_at_a_time(self):
         self.as_admin()
-        r = self.post("gemstone_schedule_save", self.body())
-        self.assertEqual(r.json()["job"]["state"], "done", r.json())
+        self.assertIsNone(self.save(self.body()))
         ops = self.timer_ops()
         self.assertEqual([o for o, _ in ops], ["create_timer", "wait", "create_timer", "wait"])
         self.assertEqual(ops[0][1], ops[1][1])
@@ -1647,43 +1762,38 @@ class ScheduleTests(Fresh, TestCase):
     def test_edit_toggle_and_delete_reach_every_light(self):
         self.as_admin()
         sid = "t-house"
-        r = self.post("gemstone_schedule_save", self.body(id=sid, repeat="daily", days=[], on="sunset",
-                                                          on_offset=-30, off="23:00", name="Orange"))
-        self.assertEqual(r.json()["job"]["state"], "done", r.json())
+        self.assertIsNone(self.save(self.body(id=sid, repeat="daily", days=[], on="sunset",
+                                              on_offset=-30, off="23:00", name="Orange")))
         self.assertEqual([o for o, _ in self.timer_ops()], ["update_timer", "wait"] * 2)
         self.assertEqual({t.timer_data.off_time for t in self.fake.timers.values()}, {"23:00"})
         self.fake.writes.clear()
-        self.post("gemstone_schedule_toggle", {"id": sid, "enabled": False})
+        self.assertIsNone(self.edit({"op": "disable", "id": sid}))
         self.assertEqual([o for o, _ in self.timer_ops()], ["set_timer_enabled", "wait"] * 2)
         self.assertFalse(any(t.enabled for t in self.fake.timers.values()))
-        self.post("gemstone_schedule_delete", {"id": sid})
+        self.assertIsNone(self.edit({"op": "delete", "id": sid}))
         self.assertEqual(self.fake.timers, {})
 
     def test_dropping_a_light_deletes_only_its_timer(self):
         self.as_admin()
-        self.post("gemstone_schedule_save", self.body(id="t-house", lights=["house"], repeat="daily", days=[],
-                                                      on="sunset", on_offset=-30, off="22:00",
-                                                      name="1 on, 3 off Orange", design="p-ours"))
+        self.assertIsNone(self.save(self.body(id="t-house", lights=["house"], repeat="daily", days=[],
+                                              on="sunset", on_offset=-30, off="22:00",
+                                              name="1 on, 3 off Orange", design="p-ours")))
         self.assertEqual(sorted(self.fake.timers), ["t-house"])
 
     def test_same_start_on_shared_lights_is_refused(self):
         self.as_admin()
-        r = self.post("gemstone_schedule_save", self.body(lights=["tub"], repeat="weekly", days=[6],
-                                                          on="sunset", on_offset=-30))
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("already starts at that time", r.json()["error"])
+        err = self.save(self.body(lights=["tub"], repeat="weekly", days=[6], on="sunset", on_offset=-30))
+        self.assertIn("already starts at that time", err)
         self.assertEqual(self.fake.writes, [])
         # A different tier, time or light is fine: the timeline shows who wins.
         for ok in ({"repeat": "yearly", "start": "12-24", "end": "12-26", "on": "sunset", "on_offset": -30},
                    {"on": "sunset", "on_offset": -15}):
-            service._job.clear()
-            self.assertEqual(self.post("gemstone_schedule_save", self.body(**ok)).status_code, 200, ok)
+            self.assertIsNone(self.save(self.body(**ok)), ok)
 
     def test_reenabling_into_a_clash_is_refused(self):
         self.as_admin()
         self.fake.add_timer("t-x", "house", name="Copy", enabled=False)
-        r = self.post("gemstone_schedule_toggle", {"id": "t-x", "enabled": True})
-        self.assertEqual(r.status_code, 400)
+        self.assertIsNotNone(self.edit({"op": "enable", "id": "t-x"}))
 
     def test_coming_up_shows_the_winner_and_whats_beaten(self):
         self.fake.add_timer("t-xmas", "house", name="Lodge night", timer_type="yearly", days_of_week=list(range(7)),
@@ -1723,11 +1833,7 @@ class ScheduleTests(Fresh, TestCase):
         self.assertIsNone(service.schedule_now(self.local(23)))
 
     def test_guests_get_nothing_from_the_plan(self):
-        for name, method in (("gemstone_plan", "get"), ("gemstone_schedule_save", "post"),
-                             ("gemstone_schedule_toggle", "post"), ("gemstone_schedule_delete", "post")):
-            r = (self.client.get(reverse(name)) if method == "get"
-                 else self.post(name, {"id": "t-house", "enabled": False, **self.body()}))
-            self.assertEqual(r.status_code, 403, name)
+        self.assertEqual(self.client.get(reverse("gemstone_plan")).status_code, 403)
         self.assertEqual(len(self.fake.timers), 2)
         self.assertEqual(self.fake.writes, [])
         page = self.client.get(reverse("gemstone_index")).content.decode()
@@ -1740,8 +1846,8 @@ class ScheduleTests(Fresh, TestCase):
 
     def test_guest_state_has_only_the_tonight_line(self):
         self.fake.states["house"].update(onState=True, pattern=pat("p-orange", "1 on, 3 off Orange"))
-        with patch.object(service, "_local_now", lambda now=None: timezone.localtime(now or self.local(19))):
-            data = self.client.get(reverse("gemstone_state")).json()
+        patch_all("_local_now", lambda now=None: timezone.localtime(now or self.local(19)))
+        data = self.client.get(reverse("gemstone_state")).json()
         self.assertEqual(set(data["schedule_now"]), {"name", "until"})
         text = json.dumps(data)
         for leak in ("t-house", "t-tub", "timeline", "light_names", "\"repeat\"", "\"days\""):
@@ -1864,72 +1970,25 @@ class AssistantTests(Fresh, TestCase):
         self.assertTrue(self.run_tool("lights_status", zone="hot tub").startswith("Hot Tub: off."))
         self.assertEqual(self.fake.writes, [])
 
-    def test_on_off(self):
-        self.assertEqual(self.run_tool("set_lights", on=True, zone="hot tube"),
-                         "The Hot Tub lights are on, playing Blue." + assistant._until_note())
-        self.assertTrue(self.fake.states["tub"]["onState"])
-        self.assertTrue(service.until()["guest"])  # guests' lights go off by 10 PM, as on the page
-        self.assertIn("already on", self.run_tool("set_lights", on=True))
-        self.assertEqual(self.run_tool("set_lights", on=False), "The lights are off now.")
-        self.assertFalse(self.fake.states["house"]["onState"] or self.fake.states["tub"]["onState"])
+    def test_voice_changes_nothing_yet(self):
+        # Changing the lights is a hub command; voice has no hub ticket yet, so set_lights
+        # says where to do it and never writes, for guests and admins alike.
+        for mode in (GUEST, ADMIN):
+            for args in ({"on": True}, {"on": False, "zone": "house"}, {"pattern": "christmas"},
+                         {"color": "blue", "zone": "house"}, {"brightness": 50},
+                         {"brightness_change": "down", "zone": "house"}, {}):
+                self.assertEqual(self.run_tool("set_lights", mode=mode, **args), assistant.NO_VOICE, (mode, args))
+        self.assertEqual(self.fake.writes, [])
+        self.assertEqual(service.activity(), [])
         self.assertIsNone(service.until())
-        self.assertEqual(self.run_tool("set_lights", on=False, zone="house"), "The House lights are already off.")
-        self.run_tool("set_lights", on=True, mode=ADMIN)
-        self.assertIsNone(service.until())  # admins aren't limited
-        self.assertEqual(service.activity()[0]["by"], "admin")
+        for word in ("hub", "update", "Update"):
+            self.assertNotIn(word, assistant.NO_VOICE)
 
-    def test_pattern_by_theme(self):
-        text = self.run_tool("set_lights", pattern="christmas")
-        self.assertTrue(text.startswith("The lights are on Traditional Christmas."), text)  # the most played
-        self.assertIn("Others: Christmas Glam", text)
-        self.assertEqual([a for a in self.fake.ops("play")], [("house", "Traditional Christmas"),
-                                                              ("tub", "Traditional Christmas")])
-        self.assertEqual(service.activity()[0]["by"], "guest")
-
-    def test_unknown_pattern_suggests(self):
-        with self.assertRaises(ToolError) as cm:
-            self.run_tool("set_lights", pattern="chrismas tree")
-        self.assertIn("Close ones", str(cm.exception))
-        self.assertIn("Christmas Glam", str(cm.exception))
-        with self.assertRaises(ToolError) as cm:
-            self.run_tool("set_lights", pattern="zzzz")
-        self.assertIn("Some favourites", str(cm.exception))
-        self.assertEqual(self.fake.writes, [])
-
-    def test_library_pattern_once_loaded(self):
-        with self.assertRaises(ToolError):
-            self.run_tool("set_lights", pattern="candy cane")
-        service.library()
-        self.assertIn("Candy cane", self.run_tool("set_lights", pattern="candy cane", zone="house"))
-
-    def test_colour(self):
-        text = self.run_tool("set_lights", color="blue", zone="house")
-        self.assertEqual(text, "The House lights are on blue.")
-        self.assertEqual(self.fake.states["house"]["pattern"]["id"], service.solid_id("#2f6bff"))
-        with self.assertRaises(ToolError) as cm:
-            self.run_tool("set_lights", color="plaid")
-        self.assertIn("warm white", str(cm.exception))
-
-    def test_pattern_at_a_brightness(self):
-        self.run_tool("set_lights", pattern="christmas glam", brightness=40, zone="house")
-        self.assertEqual(self.fake.states["house"]["pattern"]["brightness"], 102)
-        self.assertEqual(len(self.fake.ops("play")), 1)
-
-    def test_brightness(self):
-        self.assertEqual(self.run_tool("set_lights", brightness=50),
-                         "The lights are at 50%. The Hot Tub is off.")
-        self.assertEqual(self.fake.states["house"]["pattern"]["brightness"], 128)
-        self.assertFalse(self.fake.states["tub"]["onState"])
-        self.assertEqual(self.run_tool("set_lights", brightness_change="down", zone="house"),
-                         "The House lights are at 30%.")
-        self.assertEqual(self.run_tool("set_lights", brightness_change="up", by=50, zone="house"),
-                         "The House lights are at 80%.")
-        self.assertEqual(self.run_tool("set_lights", brightness_change="down", zone="hot tub"),
-                         "The Hot Tub lights are off. Turn them on first.")
-        self.assertEqual(self.run_tool("set_lights", brightness=0, zone="house"), "The House lights are off now.")
-
-    def test_bad_requests(self):
-        for args in ({}, {"on": False, "pattern": "christmas"}, {"pattern": "christmas", "color": "red"}):
-            with self.assertRaises(ToolError):
-                self.run_tool("set_lights", **args)
-        self.assertEqual(self.fake.writes, [])
+    def test_no_writer_is_reachable_from_voice(self):
+        import ast
+        tree = ast.parse((ROOT / "assistant.py").read_text(encoding="utf-8"))
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        for writer in ("apply", "vendor_config", "send", "write", "play", "power", "brightness", "set_until",
+                       "set_dark", "live", "undo"):
+            self.assertNotIn(writer, names | attrs, writer)

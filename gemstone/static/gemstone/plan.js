@@ -12,7 +12,7 @@
   const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const OFF_MIN = -120, OFF_MAX = 120, OFF_STEP = 5;
 
-  let S = {}, P = null, OURS = null, days = 14, F = null, pollT = null, seenJob = null, apMounted = false;
+  let S = {}, P = null, OURS = null, days = 14, F = null, pollT = null, busy = false, apMounted = false;
 
   function h(tag, cls, text) {
     const e = document.createElement(tag);
@@ -105,35 +105,30 @@
       return;
     }
     render();
-    watchJob(P.job);
   }
-  function watchJob(job) {
-    clearTimeout(pollT);
-    const box = $('pl-job');
-    const running = job && job.state === 'running';
-    box.hidden = !running;
-    if (running) {
-      box.textContent = { save: 'Saving schedule…', toggle: 'Updating schedule…', delete: 'Deleting schedule…' }[job.what] || 'Saving…';
-      pollT = setTimeout(() => { if (!$('v-plan').hidden) load(); else pollT = null; }, 2000);
-      seenJob = job.id;
-      return;
-    }
-    if (job && job.id === seenJob) {
-      seenJob = null;
-      if (job.state === 'error') toast(job.error || 'Couldn’t save that', true);
-      else toast({ save: 'Schedule saved', toggle: 'Schedule updated', delete: 'Schedule deleted' }[job.what] || 'Saved');
-    }
+  // A schedule change is one hub command (gemstone_timer_edit) to one connected controller.
+  // Gemstone takes a while to save a schedule on every light, so the card says so meanwhile.
+  const DOING = { save: 'Saving schedule…', enable: 'Updating schedule…', disable: 'Updating schedule…', delete: 'Deleting schedule…' };
+  const DONE = { save: 'Schedule saved', enable: 'Schedule updated', disable: 'Schedule updated', delete: 'Schedule deleted' };
+  function showBusy(op) {
+    busy = !!op;
+    $('pl-job').hidden = !op;
+    if (op) $('pl-job').textContent = DOING[op];
+    if (P) render();
   }
-  async function send(url, body) {
+  async function send(value) {
+    if (!window.GemstoneCmd) { toast('Waiting to connect', true); return false; }
+    showBusy(value.op);
     try {
-      const r = await api(url, body);
-      seenJob = r.job && r.job.id;
-      watchJob(r.job);
+      const r = await window.GemstoneCmd.anchor('gemstone_timer_edit', value);
+      toast(r.final ? DONE[value.op] : DOING[value.op]);
+      clearTimeout(pollT);
+      pollT = setTimeout(() => { if (!$('v-plan').hidden) load(); }, r.final ? 0 : 4000);
       return true;
     } catch (e) {
       toast(e.message, true);
       return false;
-    }
+    } finally { showBusy(null); }
   }
 
   // ------------------------------------------------------------ coming up
@@ -193,7 +188,6 @@
     list.textContent = '';
     const scheds = P.schedules || [];
     if (!scheds.length) { list.appendChild(h('div', 'pl-empty', 'No schedules yet')); return; }
-    const busy = P.job && P.job.state === 'running';
     const playing = playingKeys();
     scheds.forEach((s) => {
       const c = h('div', 'pl-card' + (s.enabled ? '' : ' off'));
@@ -215,7 +209,7 @@
       tg.setAttribute('aria-label', s.enabled ? 'Turn ' + s.name + ' off' : 'Turn ' + s.name + ' on');
       tg.appendChild(h('span', 'g-sw'));
       tg.disabled = busy;
-      tg.onclick = () => send(D.scheduleToggleUrl, { id: s.id, enabled: !s.enabled });
+      tg.onclick = () => send({ op: s.enabled ? 'disable' : 'enable', id: s.id });
       c.appendChild(tg);
       list.appendChild(c);
     });
@@ -224,12 +218,13 @@
     root.querySelectorAll('#pl-range button').forEach((b) => b.classList.toggle('on', Number(b.dataset.days) === days));
     renderTimeline();
     renderList();
-    $('pl-new').disabled = !!(P.job && P.job.state === 'running');
+    $('pl-new').disabled = busy;
   }
 
   // ------------------------------------------------------------ editor
   function blank() {
-    const lights = (S.controllers || []).map((c) => c.id);
+    // A new schedule starts on the lights the hub can change.
+    const lights = (S.controllers || []).filter((c) => c.connected).map((c) => c.id);
     return { id: null, name: '', lights, design: null, repeat: 'daily', days: [5, 6], start: '12-24', end: '12-26',
       on: 'sunset', ontime: '18:00', offset: 0, off: 'time', offtime: '22:00', enabled: true };
   }
@@ -280,6 +275,16 @@
     lights.textContent = '';
     (S.controllers || []).forEach((c) => {
       const on = F.lights.includes(c.id);
+      if (!c.connected) {
+        // Dimmed and can't be changed until the hub connects it (a schedule on it can't be saved).
+        const b = h('button', 'pl-pick idle' + (on ? ' on' : ''));
+        b.disabled = true;
+        b.appendChild(h('span', 'pl-ck', on ? '✓' : ''));
+        b.appendChild(document.createTextNode(c.name));
+        b.appendChild(h('small', 'pl-idle', 'Not connected'));
+        lights.appendChild(b);
+        return;
+      }
       const b = h('button', 'pl-pick' + (on ? ' on' : ''));
       b.appendChild(h('span', 'pl-ck', on ? '✓' : ''));
       b.appendChild(document.createTextNode(c.name));
@@ -366,7 +371,10 @@
   $('pl-save').onclick = async () => {
     const b = body();
     $('pl-save').disabled = true;
-    if (await send(D.scheduleSaveUrl, b)) closeEditor();
+    // Empty fields stay out: the hub checks the value against the control's schema.
+    const schedule = {};
+    Object.keys(b).forEach((k) => { if (b[k] !== null && b[k] !== undefined && b[k] !== '') schedule[k] = b[k]; });
+    if (await send({ op: 'save', schedule })) closeEditor();
     else renderEditor();
   };
   // Delete asks once more on the same button (no pop-up dialogs on the kiosk).
@@ -380,7 +388,7 @@
     }
     clearTimeout(delT);
     delArmed = false;
-    if (await send(D.scheduleDeleteUrl, { id: F.id })) closeEditor();
+    if (await send({ op: 'delete', id: F.id })) closeEditor();
   };
 
   window.GemstonePlan = {

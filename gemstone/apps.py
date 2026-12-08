@@ -6,7 +6,8 @@ class GemstoneConfig(AppConfig):
     name = "gemstone"
 
     def ready(self):
-        from . import worker
+        # Polls Gemstone and runs the armed automations only inside this app's container
+        # (BDH_APP_ID), never in tests or hub_smoke.
+        from .connector.worker import start
 
-        if worker.should_start():
-            worker.start()
+        start()

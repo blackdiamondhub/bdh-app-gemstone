@@ -22,6 +22,12 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .pg{flex:1;min-width:0;padding:28px 40px;display:flex;flex-direction:column;gap:24px}
 .gs-msg{position:absolute;left:40px;right:40px;top:28px;z-index:4;background:var(--s1);border-radius:22px;padding:28px 34px;font-size:24px;color:var(--t2);box-shadow:0 10px 40px #000a}
 .gs-msg b{color:var(--t)}
+/* Lights not connected to the hub yet: an amber note; the controls that would change them are off. */
+.gs-wait{display:flex;align-items:center;gap:12px;margin:0 0 14px;padding:14px 20px;border-radius:16px;background:#3a2a0a;color:#ffd27a;font-size:18px;flex:none}
+.gs-wait[hidden]{display:none}
+.gs-wait i{color:#f5a524}
+.gs-wait span{min-width:0;overflow-wrap:anywhere}
+.gs.gs-waiting [data-lights],.gs.gs-waiting .sl,.gs.gs-waiting .t-sched,.gs.gs-waiting .cards .g-card{pointer-events:none;opacity:.45}
 
 /* header, chips */
 .gs .hdr{display:flex;align-items:center;gap:20px;flex:none}
@@ -33,6 +39,14 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .dev.m .chip-c.on{background:#22344c;color:#fff;box-shadow:inset 0 0 0 2px var(--blue)}
 .gs .dev.m .chip-c.on .ck{background:var(--blue);border-color:var(--blue);color:#fff}
 .gs .dev .chip-c.off{opacity:.55}
+/* A light the hub hasn't connected: dimmed, never ticked, can't be selected. */
+.gs .dev .chip-c.idle{opacity:.5;background:none;box-shadow:none;color:var(--t2)}
+.gs .dev.m .chip-c.idle .ck{background:none;border-color:var(--t3);color:transparent}
+.gs .inset.idle .pic{opacity:.5}
+.gs-wait.flash{animation:gs-flash .9s ease-out}
+@keyframes gs-flash{0%{box-shadow:inset 0 0 0 3px #f5a524}100%{box-shadow:inset 0 0 0 3px transparent}}
+.gs .pl-pick.idle,.gs .ap-check.idle{opacity:.5;cursor:default}
+.gs .pl-idle,.gs .ap-idle{margin-left:10px;font-size:.85em;color:var(--t2)}
 .gs .th{width:52px;height:36px;border-radius:8px;background:#222a36 center/cover;flex:none;position:relative;overflow:hidden}
 .gs .th svg{position:absolute;top:0;left:0;width:100%;height:100%}
 .gs .gs-float{position:absolute;right:28px;top:24px;background:rgba(21,24,29,.85);z-index:2}
@@ -207,6 +221,21 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .g-sw:after{content:"";position:absolute;top:4px;left:4px;width:30px;height:30px;border-radius:50%;background:#9aa6c4;transition:left .2s}
 .gs .g-lights.on .g-sw{background:#2fbf5a}
 .gs .g-lights.on .g-sw:after{left:30px;background:#fff}
+/* A change out to the lights: the switch spins until they're seen to change. */
+.gs .g-spin{display:none;width:22px;height:22px;border-radius:50%;border:3px solid #9aa6c4;border-top-color:transparent;animation:gs-spin .8s linear infinite;flex:none}
+.gs .g-lights.busy .g-spin{display:block}
+.gs .g-card .pl.busy:after{content:"";display:inline-block;width:10px;height:10px;margin-left:6px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;animation:gs-spin .8s linear infinite;vertical-align:-1px}
+@keyframes gs-spin{to{transform:rotate(360deg)}}
+/* Tonight's result pill (not a toast): pending, seen, not confirmed (amber), not sent (red). */
+.gs .t-res{display:flex;flex-direction:column;align-items:flex-start;gap:6px;margin-top:14px;text-shadow:none}
+.gs .t-res[hidden]{display:none}
+.gs .t-res b{display:inline-flex;align-items:center;gap:10px;min-height:44px;padding:0 18px;border-radius:22px;font-size:20px;font-weight:600;background:rgba(21,24,29,.88);color:var(--t)}
+.gs .t-res.busy b:before{content:"";width:18px;height:18px;border-radius:50%;border:3px solid #9aa6c4;border-top-color:transparent;animation:gs-spin .8s linear infinite}
+.gs .t-res.ok b{background:rgba(31,140,66,.92);color:#fff}
+.gs .t-res.warn b{background:#f5a524;color:#1d1400}
+.gs .t-res.err b{background:#d42a2f;color:#fff}
+.gs .t-res span{font-size:19px;color:var(--t);background:rgba(21,24,29,.88);padding:6px 12px;border-radius:10px}
+.gs .t-res span:empty{display:none}
 .gs .hero.g-pvw{box-shadow:0 0 0 4px #ffb800}
 .gs .hero.g-lv{box-shadow:0 0 0 4px #2fbf5a}
 .gs .g-card.g-pvw::after{border-color:#ffb800}
@@ -309,6 +338,11 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs-set .hdr{min-height:0}
 .gs-set .dev .chip-c{padding:10px 18px;font-size:17px}
 .gs-set .s-acct{font-size:16px}
+/* Settings content (back link, heading and editor) is capped and centred on wide screens. */
+.gs-setwrap{max-width:1200px;margin-left:auto;margin-right:auto}
+.gs-set .s-idle{display:flex;flex-direction:column;gap:6px;color:#ffd27a;font-size:16px}
+.gs-set .s-idle[hidden]{display:none}
+.gs-set .s-idle i{color:#f5a524}
 .gs-set .s-body{gap:22px;align-items:flex-start}
 .gs-set .ed{flex:1 1 0;width:auto;height:clamp(300px,34vw,640px);border-radius:22px}
 .gs-set .tip{font-size:16px;padding:10px 16px;left:16px;top:16px;max-width:min(560px,70%)}
@@ -350,6 +384,12 @@ body.gs-page{background:#0B0D10;overflow:hidden}
   .gs .stat .a{font-size:13px}
   .gs .stat .b{font-size:26px}
   .gs .stat .c{font-size:15px}
+  .gs .t-res{margin-top:8px;gap:4px}
+  .gs .t-res b{min-height:34px;padding:0 12px;font-size:15px;border-radius:17px}
+  .gs .t-res span{font-size:14px;padding:4px 8px}
+  /* the pill takes the label's place; with a second line the hero grows instead of pushing the title under the chips */
+  .gs #t-hero.g-res .stat .a{display:none}
+  .gs #t-hero.g-res2{height:262px}
   .gs .gs-float{right:10px;top:10px;padding:4px}
   .gs .dev .chip-c{padding:8px 12px;font-size:15px;gap:8px}
   .gs .dev .th{display:none}

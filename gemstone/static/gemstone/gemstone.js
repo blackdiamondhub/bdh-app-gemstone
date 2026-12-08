@@ -48,6 +48,45 @@
     }
     return j;
   }
+  // ------------------------------------------------------------ hub commands
+  // Everything that changes the lights is a hub command per controller (GemstoneCore.command):
+  // the hub checks who asked and what they may do; the app's connector does the write.
+  const Core = window.GemstoneCore;
+  function newId() {
+    const a = (window.crypto && crypto.getRandomValues) ? Array.from(crypto.getRandomValues(new Uint32Array(3))) : [Date.now(), Math.random() * 1e9, Math.random() * 1e9];
+    return 'gs' + a.map((n) => Math.floor(n).toString(36)).join('');
+  }
+  // Outside the hub shell there is no ticket. Guests aren't told about the hub.
+  const NO_SHELL = () => (S.admin ? 'Open Gemstone on the hub screen to change the lights'
+    : 'Open Gemstone from the home screen.');
+  const cmdDeps = {
+    id: newId,
+    ticket: (req) => (window.bdh && window.bdh.ticket ? window.bdh.ticket(req)
+      : Promise.reject(Object.assign(new Error(NO_SHELL()), { code: 'no_shell' }))),
+    post: (body) => api(url('command'), body),
+    // Until the hub has a final answer the change stays pending (GemstoneCore.command polls this).
+    status: (id) => api(url('commandStatus', id)),
+  };
+  // Send ``control`` = ``value`` to each controller in ``ids`` and wait for the hub's final answer.
+  // Throws when none changed (``unconfirmed`` set when it may have: the lights didn't show it);
+  // a toast names the ones that didn't when only some did. Resolves to { correlation, results }.
+  async function cmd(ids, control, value, correlation) {
+    const res = await Core.command(cmdDeps, S.controllers, ids, control, value, correlation);
+    const sum = Core.summarize(res.results);
+    if (sum.level === 'fail') throw new Error(sum.text);
+    if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true });
+    if (sum.level === 'partial') toast(sum.text, true);
+    return res;
+  }
+  // Account-wide changes (Autopilot, schedules) go to one connected controller, as one
+  // command. The Plan tab and the Autopilot card send theirs through this.
+  async function cmdAnchor(control, value) {
+    const a = Core.anchor(S.controllers);
+    if (!a) throw new Error('Waiting to connect');
+    return (await cmd([a], control, value)).results[0];
+  }
+  window.GemstoneCmd = { anchor: cmdAnchor };
+  const connectedIds = (ids) => ids.filter((id) => { const c = (S.controllers || []).find((x) => x.id === id); return c && c.connected; });
   function fmtTime(d) {
     if (!(d instanceof Date)) d = new Date(d);
     let hh = d.getHours(); const mm = d.getMinutes();
@@ -77,7 +116,8 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { t.hidden = true; }, action ? 8000 : 4000);
   }
-  const fail = (e) => toast(e.message || String(e), true);
+  // "Not confirmed" isn't a failure (it may have changed): no red.
+  const fail = (e) => toast(e.message || String(e), !(e && e.unconfirmed));
 
   const pop = $('gs-pop');
   function openPop(anchor, build, cls) {
@@ -110,13 +150,25 @@
   const ctrlById = (id) => ctrls().find((c) => c.id === id);
   let sel = [];
   try { sel = JSON.parse(localStorage.getItem('gs-sel') || '[]') || []; } catch (e) { sel = []; }
+  // Only connected lights can be selected: a light the hub hasn't connected never looks changeable.
+  const live = () => ctrls().filter((c) => c.connected);
+  const idleCtrls = () => ctrls().filter((c) => !c.connected);
   function fixSel() {
-    const ids = ctrls().map((c) => c.id);
+    const ids = live().map((c) => c.id);
     sel = sel.filter((i) => ids.includes(i));
     if (!sel.length) sel = ids.slice();
   }
-  const selCtrls = () => sel.map(ctrlById).filter(Boolean);
-  const namesOf = (list) => list.map((c) => c.name).join(' + ');
+  const selCtrls = () => sel.map(ctrlById).filter((c) => c && c.connected);
+  const namesOf = (list) => Core.andList(list.map((c) => c.name));
+  // What a light the hub hasn't connected says instead of On or Off.
+  const IDLE_WORD = () => Core.lightLabel(null, !!S.admin).text;
+  // Tapping something that needs a connected light points at the note at the top.
+  function flashWait() {
+    const w = $('gs-wait');
+    if (!w || w.hidden) return;
+    w.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    w.classList.remove('flash'); void w.offsetWidth; w.classList.add('flash');
+  }
   function saveSel() { try { localStorage.setItem('gs-sel', JSON.stringify(sel)); } catch (e) { /* private mode */ } }
 
   function thumb(c) {
@@ -130,8 +182,20 @@
       box.textContent = '';
       box.hidden = ctrls().length < 2;
       ctrls().forEach((c) => {
+        if (!c.connected) {
+          // Dimmed, never ticked, can't be selected: tapping it shows why.
+          const b = h('button', Core.chipClass(c, false));
+          b.setAttribute('aria-disabled', 'true');
+          b.title = c.name + ': ' + IDLE_WORD();
+          b.appendChild(h('span', 'ck', '✓'));
+          b.appendChild(thumb(c));
+          b.appendChild(document.createTextNode(c.name));
+          b.onclick = flashWait;
+          box.appendChild(b);
+          return;
+        }
         const on = sel.includes(c.id);
-        const b = h('button', 'chip-c' + (on ? ' on' : '') + (c.online ? '' : ' off'));
+        const b = h('button', Core.chipClass(c, on));
         b.appendChild(h('span', 'ck', '✓'));
         b.appendChild(thumb(c));
         b.appendChild(document.createTextNode(c.name));
@@ -402,69 +466,113 @@
     } catch (e) { /* keep the last state */ }
   }
   function refreshSoon(ms) { clearTimeout(stateT); stateT = setTimeout(refreshState, ms); }
-  // Show ``apply`` now, send ``send`` in the background, put things back if it fails.
-  async function optimistic(list, apply, send) {
-    const before = list.map((c) => [c, c.state]);
-    apply();
+  // Tonight's play and on/off: the switch and the card stay where the person put them (with a
+  // spinner) while the change is out; the hero keeps what the lights were last seen doing until
+  // they're seen to change. The pill says where the change is (GemstoneCore.resultPill).
+  let W = null; // { ids, on, pattern }: sent, not yet seen
+  let resTimer = null, resTok = 0;
+  function showResult(r) {
+    const el = $('t-res');
+    if (!el) return;
+    clearTimeout(resTimer);
+    el.className = 't-res ' + r.tone;
+    el.querySelector('b').textContent = r.pill;
+    el.querySelector('span').textContent = r.line || '';
+    el.hidden = false;
+    // On a phone the hero is short: the pill takes the label's (and with a second line, the subtitle's) place.
+    const hero = $('t-hero');
+    hero.classList.add('g-res');
+    hero.classList.toggle('g-res2', !!r.line);
+    const ms = Core.PILL_MS[r.tone];
+    if (ms) resTimer = setTimeout(() => { el.hidden = true; hero.classList.remove('g-res', 'g-res2'); }, ms);
+  }
+  // A pending command's progress for the pill: it never goes back (one light "sent", the next
+  // "sending" still reads "Sent").
+  function onPending(tok) {
+    const phase = Core.progress();
+    return (st) => { const at = phase(st); if (tok === resTok) showResult(Core.resultPill(at)); };
+  }
+  const wantOf = (c) => (W && c && W.ids.includes(c.id)
+    ? { on: W.on, pattern: W.pattern || (c.state && c.state.pattern) } : (c && c.state) || {});
+  async function sendWant(list, want, control, value) {
+    const me = { ids: list.map((c) => c.id), on: !!want.on, pattern: want.pattern || null };
+    const tok = ++resTok;
+    W = me;
+    showResult(Core.resultPill('accepted'));
     renderView();
     pending++;
-    try { return await send(); } catch (e) {
-      before.forEach(([c, st]) => { c.state = st; });
-      renderView();
-      fail(e);
-      return null;
-    } finally {
-      pending--;
-      if (!pending) refreshSoon(2000);
+    const deps = Object.assign({}, cmdDeps, {
+      onState: onPending(tok),
+    });
+    let res = { results: [] };
+    try { res = await Core.command(deps, S.controllers, me.ids, control, value); } catch (e) { /* not sent */ }
+    pending--;
+    // Each light seen to change: now that's a fact for it. The others keep the last state they
+    // were seen in, so the hero and each light's card agree with what the lights showed.
+    const seenIds = new Set(res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)));
+    list.forEach((c) => {
+      if (seenIds.has(String(c.id))) c.state = Object.assign({}, c.state, { on: me.on }, me.pattern ? { pattern: me.pattern } : {});
+    });
+    if (W === me) W = null;
+    if (tok === resTok) {
+      const r = Core.resultFor(res.results, Core.seenWords(me.on, me.pattern || ((list[0] || {}).state || {}).pattern));
+      const shell = res.results.find((x) => x.code === 'no_shell');
+      if (shell) r.line = shell.error; // outside the hub's page: say where to open it
+      showResult(r);
     }
+    renderView();
+    if (!pending) refreshSoon(2000);
+    return res;
   }
 
   async function play(ref, preview) {
     const ids = sel.slice(), list = selCtrls();
-    const name = (preview && preview.name) || ref.name || 'pattern';
-    toast(['Playing ', { b: name }, ' on ' + namesOf(list)]);
+    if (!list.length) return;
     if (ref && ref.id) {
       const was = playsNow()[ref.id] || {};
       myPlays[ref.id] = { n: (was.n || 0) + 1, at: new Date().toISOString() };
     }
-    await optimistic(list,
-      () => list.forEach((c) => { c.state = { on: true, pattern: preview || (c.state && c.state.pattern) }; }),
-      () => api(url('play'), { ids, pattern: ref }));
+    const pattern = preview || (ref.name ? { name: ref.name } : null);
+    await sendWant(list.filter((c) => ids.includes(c.id)), { on: true, pattern },
+      'gemstone_play', ref.id ? { pattern: ref.id } : { color: ref.color, name: ref.name || '' });
   }
 
   // ------------------------------------------------------------ lights switch (off = preview on the picture only)
-  // The switch mirrors the real lights: it is on when any selected controller is on.
+  // The switch mirrors the real lights (on when any selected controller is on), or the change
+  // that's out to them.
   let PV = null; // { ref, pat } previewed on the picture while the lights are off
   // Create's "Show on house" try: { prevName, prevOn, undo, ids, timer } while the design is on the lights.
   let T = null;
   const lightsOn = () => selCtrls().some((c) => c.state && c.state.on);
+  const wantOn = () => selCtrls().some((c) => wantOf(c).on);
   function choose(ref, pat) {
-    if (lightsOn()) { PV = null; play(ref, pat); return; }
+    if (wantOn()) { PV = null; play(ref, pat); return; }
     PV = { ref, pat };
     renderView();
   }
   async function setLights(on) {
-    const list = selCtrls(), ids = sel.slice();
+    const list = selCtrls();
     if (!list.length) return;
     if (on && PV) {
       const p = PV; PV = null;
       await play(p.ref, p.pat);
     } else {
-      toast([on ? 'Turning on ' : 'Turning off ', { b: namesOf(list) }]);
-      await optimistic(list, () => list.forEach((c) => { c.state = Object.assign({}, c.state, { on }); }),
-        () => api(url('power'), { ids, on }));
+      await sendWant(list, { on: !!on }, 'power', !!on);
     }
   }
   function renderLights() {
-    const on = lightsOn();
+    const on = wantOn(), busy = !!W;
     root.querySelectorAll('[data-lights]').forEach((b) => {
       b.classList.toggle('on', on);
+      b.classList.toggle('busy', busy);
+      if (!b.querySelector('.g-spin')) b.appendChild(h('span', 'g-spin'));
       b.querySelector('.g-st').textContent = on ? 'LIVE' : 'PREVIEW';
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      b.setAttribute('aria-busy', busy ? 'true' : 'false');
     });
     const t = $('t-hero'), c = $('c-hero');
-    t.classList.toggle('g-lv', on);
-    t.classList.toggle('g-pvw', !on && !!PV);
+    t.classList.toggle('g-lv', lightsOn());
+    t.classList.toggle('g-pvw', !lightsOn() && !!PV);
     // Create is a fitting room: only a "Show on house" try puts it on the lights.
     c.classList.toggle('g-lv', !!T);
     c.classList.toggle('g-pvw', !T);
@@ -478,6 +586,13 @@
     return { pattern: st.pattern, on: !!st.on, preview: false };
   }
   function heroText(list, nameId, subId, aId) {
+    if (!list.length) {
+      // Nothing connected: the picture, never On or Off.
+      if (aId) $(aId).textContent = '';
+      $(nameId).textContent = ctrls().length ? IDLE_WORD() : '—';
+      $(subId).textContent = '';
+      return;
+    }
     const first = list[0], s = shown(first);
     if (aId) $(aId).textContent = s.preview ? 'Preview' : 'Now playing';
     if (s.preview) {
@@ -485,8 +600,8 @@
       $(subId).textContent = 'On the picture only · real lights unchanged';
       return;
     }
-    $(nameId).textContent = first ? (s.on ? ((s.pattern && s.pattern.name) || 'On') : 'Lights off') : '—';
-    $(subId).textContent = statusLine(list);
+    $(nameId).textContent = Core.heroName(list);
+    $(subId).textContent = Core.statusLine(list);
   }
   const playPattern = (p) => choose({ id: p.id }, p);
   const SOLIDS = [['Warm white', '#fff1e0'], ['White', '#ffffff'], ['Red', '#e3262b'], ['Orange', '#ff7a1a'], ['Gold', '#ffb800'],
@@ -504,11 +619,11 @@
     cv.width = 540; cv.height = 224; cv.style.objectFit = 'cover';
     pv.appendChild(cv); c.appendChild(pv);
     strip(cv, p, 1.3);
-    const first = selCtrls()[0];
+    const first = selCtrls()[0], want = wantOf(first);
     if (PV && !lightsOn() && PV.pat.id === p.id) {
       c.classList.add('g-pvw'); pv.appendChild(h('span', 'pl g-pvb', 'PREVIEW'));
-    } else if (first && first.state && first.state.on && first.state.pattern && first.state.pattern.id === p.id) {
-      c.classList.add('on'); pv.appendChild(h('span', 'pl', 'LIVE'));
+    } else if (first && want.on && want.pattern && want.pattern.id === p.id) {
+      c.classList.add('on'); pv.appendChild(h('span', 'pl' + (W ? ' busy' : ''), 'LIVE'));
     }
     const info = designInfo(p);
     const cb = h('div', 'g-cb');
@@ -674,6 +789,13 @@
       msg.append(h('b', '', 'No controllers found. '), document.createTextNode('Add your lights in the Gemstone app first.'));
     }
     msg.hidden = !msg.textContent;
+    // Lights the hub hasn't connected yet show what they're doing but can't be changed.
+    const wait = $('gs-wait'), idle = idleCtrls();
+    if (wait) {
+      wait.hidden = SETUP || !S.configured || !idle.length;
+      $('gs-wait-text').textContent = Core.waitNote(idle.map((c) => c.name), !!S.admin);
+    }
+    root.classList.toggle('gs-waiting', !!ctrls().length && !live().length);
   }
 
   function renderView() {
@@ -695,15 +817,12 @@
 
   // ------------------------------------------------------------ tonight
   let bright = null, brightTimer = null, brightLive = false;
+  // The brightness last set on this pattern: the slider stays there (it never moves back on its
+  // own) until another pattern plays.
+  let brightSet = null; // { pct, pid }
   // While the brightness slider is moving the pictures follow it before the lights do.
   const withBright = (p) => (brightLive && p && bright != null
     ? Object.assign({}, p, { brightness: Math.round(Math.max(1, bright) * 255 / 100) }) : p);
-  function statusLine(list) {
-    const on = list.filter((c) => c.state && c.state.on);
-    if (!list.length) return '';
-    if (!on.length) return 'Off · ' + namesOf(list);
-    return 'Playing on ' + namesOf(on) + (on.length < list.length ? ' · ' + namesOf(list.filter((c) => !on.includes(c))) + ' off' : '');
-  }
   function renderTonight() {
     const list = selCtrls(), first = list[0];
     const sc = heroScene('t', $('t-hero'));
@@ -713,7 +832,7 @@
     // insets for the other selected controllers
     // Insets (and their canvases) are kept per controller and only updated,
     // so re-rendering doesn't pile up canvases on the display.
-    const ins = $('t-insets'), want = list.slice(1, 4);
+    const ins = $('t-insets'), want = list.slice(1).concat(idleCtrls()).slice(0, 3);
     const keep = new Set(want.map((c) => c.id));
     insets.forEach((v, id) => { if (!keep.has(id)) insets.delete(id); });
     want.forEach((c, i) => {
@@ -723,16 +842,23 @@
         const pic = h('div', 'pic'); b.appendChild(pic);
         const lb = h('div', 'lb'), tx = h('div'), nm = h('b'), sub = h('small'), dot = h('span', 'dot');
         tx.append(nm, sub); lb.append(tx, dot); b.appendChild(lb);
-        b.onclick = () => { sel = [c.id].concat(sel.filter((x) => x !== c.id)); saveSel(); renderView(); };
+        b.onclick = () => {
+          if (!ctrlById(c.id) || !ctrlById(c.id).connected) { flashWait(); return; }
+          sel = [c.id].concat(sel.filter((x) => x !== c.id)); saveSel(); renderView();
+        };
         b._scene = new Scene(pic, { small: true });
         it = { b, nm, sub, dot };
         insets.set(c.id, it);
       }
-      const on = !!(c.state && c.state.on);
+      it.b._c = c;
       it.nm.textContent = c.name;
-      it.sub.textContent = on ? ((c.state.pattern && c.state.pattern.name) || 'On') : 'Off';
-      it.dot.style.background = on ? '#3ddc84' : '';
-      it.dot.style.boxShadow = on ? '0 0 8px #3ddc84' : '';
+      it.b.classList.toggle('idle', !c.connected);
+      // A light that isn't connected never says On or Off and has no dot.
+      const lab = Core.lightLabel(c, !!S.admin);
+      it.sub.textContent = lab.text;
+      it.dot.hidden = !lab.dot;
+      it.dot.style.background = lab.dot === 'on' ? '#3ddc84' : '';
+      it.dot.style.boxShadow = lab.dot === 'on' ? '0 0 8px #3ddc84' : '';
       it.b._scene.set(c);
       if (ins.children[i] !== it.b) ins.insertBefore(it.b, ins.children[i] || null);
     });
@@ -740,7 +866,8 @@
     const anyOn = list.some((c) => c.state && c.state.on);
     if (bright == null || !brightTimer) {
       const p = st.pattern;
-      setSlider($('t-bslider'), p ? Math.round(p.brightness * 100 / 255) : 100);
+      if (brightSet && !(p && p.id === brightSet.pid)) brightSet = null;
+      setSlider($('t-bslider'), brightSet ? brightSet.pct : p ? Math.round(p.brightness * 100 / 255) : 100);
     }
     setSlider($('m-bslider'), sliders.get($('t-bslider')).value);
     ['t-bslider', 'm-bslider'].forEach((id) => $(id).classList.toggle('dis', !anyOn));
@@ -903,8 +1030,16 @@
     renderView(); redrawSched();
     pending++;
     try {
-      const r = await api(url('schedule'), body);
-      S.schedule = r.schedule;
+      if ('dark' in body) {
+        await cmd(connectedIds(ctrls().map((c) => c.id)), 'gemstone_dark_tonight', !!body.dark);
+      } else {
+        const a = Core.anchor(S.controllers);
+        if (!a) throw new Error('Waiting to connect');
+        const v = {};
+        if ('on_offset' in body) v.on_offset = body.on_offset;
+        if ('off_time' in body) v.off_time = body.off_time;
+        await cmd([a], 'gemstone_tonight', v);
+      }
     } catch (e) {
       S.schedule = prev;
       before.forEach(([c, st]) => { c.state = st; });
@@ -1284,17 +1419,25 @@
       clearTimeout(brightTimer);
       brightTimer = setTimeout(async () => {
         const pct = Math.max(1, v), list = selCtrls();
-        const old = list.map((c) => [c, c.state && c.state.pattern && c.state.pattern.brightness]);
-        list.forEach((c) => { if (c.state && c.state.pattern) c.state.pattern.brightness = Math.round(pct * 255 / 100); });
         brightTimer = null; brightLive = false;
+        const lit = list.filter((c) => c.state && c.state.on);
+        if (!lit.length) return;
+        const pp = lit[0].state.pattern;
+        brightSet = pp ? { pct, pid: pp.id } : null;
+        // The slider stays where it was put; the pill says whether the lights took it.
+        const tok = ++resTok;
+        showResult(Core.resultPill('accepted'));
         pending++;
-        try {
-          await api(url('brightness'), { ids: sel, brightness: pct });
-        } catch (e) {
-          old.forEach(([c, b]) => { if (b != null && c.state && c.state.pattern) c.state.pattern.brightness = b; });
-          fail(e);
-          renderView();
-        } finally { pending--; if (!pending) refreshSoon(2000); }
+        const deps = Object.assign({}, cmdDeps, {
+          onState: onPending(tok),
+        });
+        let res = { results: [] };
+        try { res = await Core.command(deps, S.controllers, lit.map((c) => c.id), 'brightness_pct', pct); } catch (e) { /* not sent */ }
+        pending--;
+        const seenIds = new Set(res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)));
+        lit.forEach((c) => { if (seenIds.has(String(c.id)) && c.state.pattern) c.state.pattern.brightness = Math.round(pct * 255 / 100); });
+        if (tok === resTok) showResult(Core.resultFor(res.results, 'Brightness ' + pct + '%'));
+        if (!pending) refreshSoon(2000);
       }, 300);
     };
   if (!SETUP) ['t-bslider', 'm-bslider'].forEach((id) => makeSlider($(id), onBright($(id)), commitBright));
@@ -1394,7 +1537,7 @@
     list.forEach((c) => { c.state = { on: true, pattern: Object.assign({ name: C.design.name }, pat) }; });
     pending++;
     T.at = Date.now();
-    try { await api(url('live'), { ids, pattern: spec() }); } catch (e) { fail(e); }
+    try { await cmd(ids, 'gemstone_preview', { spec: spec() }); } catch (e) { fail(e); }
     finally {
       pending--;
       if (T) T.at = Date.now();
@@ -1416,7 +1559,8 @@
     return { on: !!st.on, name: st.on && st.pattern ? st.pattern.name || 'a pattern' : '' };
   }
   async function startTry() {
-    const list = selCtrls(), ids = sel.slice();
+    // Only connected lights are tried on; a light the hub can't change is left as it is.
+    const list = selCtrls(), ids = list.map((c) => c.id);
     if (!list.length || T) return;
     const h0 = houseNow();
     T = { prevName: h0.name, prevOn: h0.on, undo: null, ids, timer: null, at: Date.now(), before: list.map((c) => [c, c.state]) };
@@ -1427,8 +1571,9 @@
     renderView();
     pending++;
     try {
-      const r = await api(url('live'), { ids, pattern: spec(), start: true });
-      if (T) T.undo = (r && r.undo) || null;
+      // The start keeps what each controller was doing; Back undoes it by this correlation id.
+      const r = await cmd(ids, 'gemstone_preview', { spec: spec(), start: true });
+      if (T) T.undo = r.correlation;
     } catch (e) {
       const t = T; T = null;
       if (t) { clearTimeout(t.timer); t.before.forEach(([c, st]) => { c.state = st; }); }
@@ -1458,8 +1603,8 @@
       renderView();
       pending++;
       try {
-        if (t.undo) await api(url('undo'), { token: t.undo });
-        else if (!t.prevOn && list.length) await api(url('power'), { ids: t.ids, on: false });
+        if (t.undo) await cmd(t.ids, 'gemstone_undo', { of: t.undo });
+        else if (!t.prevOn && list.length) await cmd(t.ids, 'power', false);
       } catch (e) { fail(e); }
       finally { pending--; if (!pending) refreshSoon(2000); }
     } else renderView();
@@ -1670,6 +1815,16 @@
     box.hidden = cs.length < 2;
     $('s-acct').textContent = '';
     $('s-acct').append(h('b', '', '✓ '), document.createTextNode('Gemstone connected · ' + cs.length + (cs.length === 1 ? ' controller' : ' controllers')));
+    const idleBox = $('s-idle');
+    if (idleBox) {
+      idleBox.textContent = '';
+      cs.filter((x) => !x.connected).forEach((x) => {
+        const row = h('div', 's-idle-row');
+        row.append(h('i', 'fa-solid fa-triangle-exclamation'), document.createTextNode(' ' + Core.setupIdleLine(x.name)));
+        idleBox.appendChild(row);
+      });
+      idleBox.hidden = !idleBox.children.length;
+    }
     const lay = c.layout || {};
     const th = $('s-thumb'); th.textContent = '';
     if (lay.photo) th.style.backgroundImage = 'url("' + photoUrl(c) + '")';
@@ -1945,9 +2100,10 @@
     if (view === 'tonight') {
       const pat = withBright(sh.pattern);
       scenes.t && scenes.t.draw(pat, sh.on, t);
-      $('t-insets').querySelectorAll('.inset').forEach((b, i) => {
-        const c = selCtrls()[i + 1];
-        if (b._scene && c) b._scene.draw(c.state && c.state.pattern, c.state && c.state.on, t);
+      $('t-insets').querySelectorAll('.inset').forEach((b) => {
+        const c = b._c && ctrlById(b._c.id);
+        // A light that isn't connected is drawn dark: the picture never says it's on.
+        if (b._scene && c) b._scene.draw(c.state && c.state.pattern, !!(c.connected && c.state && c.state.on), t);
       });
       if (pinned) {
         const pc = $('m-ph');
