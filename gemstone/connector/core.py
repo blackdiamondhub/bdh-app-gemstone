@@ -1,8 +1,9 @@
-"""What the views and the worker do with the Gemstone cloud.
+"""The connector's reads of the Gemstone cloud, and the checks and state its writers share.
 
-Everything here takes controller ids from the UI, checks them against the
-account's real controllers, and sends one write per controller through
-:func:`cloud.write`, which keeps writes a couple of seconds apart.
+Nothing here writes to Gemstone: the only writers are ``apply.py`` (the
+lights), ``vendor_config.py`` (Autopilot, timers) and ``library.py``
+(designs), each through :func:`send.write`. The UI reaches these reads only
+through ``reads.py``.
 """
 from __future__ import annotations
 
@@ -12,15 +13,22 @@ import datetime as dt
 import itertools
 import json
 import logging
+import os
 import re
 import threading
-import time
 import uuid
-from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bdh_sdk.storage import app_state
 
 from . import cloud
+from .contract import (  # noqa: F401
+    ANIMATION_NAMES,
+    ANIMATIONS,
+    MAX_COLORS,
+    MORE_ANIMATIONS,
+    PARAM_MAX,
+)
 
 APP = cloud.APP
 logger = logging.getLogger(__name__)
@@ -34,23 +42,9 @@ GUEST_FALLBACK = dt.time(17, 0)
 #: After the guest limit has passed, how long a guest can still turn lights on for.
 GUEST_GRACE = dt.timedelta(minutes=15)
 DEFAULT_LEDS = 100
-MAX_COLORS = 20
 WARM_HEX = "#fff1e0"
 WARM_INT = 0xFF000000
 
-#: The nine animations on the Create grid, as (label, Gemstone name).
-ANIMATIONS = (
-    ("Solid", "motionless"), ("Twinkle", "starry"), ("Chase", "chase"), ("Flow", "flow"),
-    ("Wave", "wave"), ("Fireworks", "fireworks"), ("Fade", "fade"), ("Pulse", "pulse"),
-    ("Marquee", "marquee"),
-)
-#: Everything else the controllers know, for "More animations".
-MORE_ANIMATIONS = (
-    "ghost", "pacman", "accent", "isofade", "around", "multipulse", "sway", "glitter",
-    "gradient", "stack", "tremor", "stretch", "spectrum", "pyramid_chase", "smooth",
-    "gradient_wave", "flicker", "spotlight", "eyeball", "glitch",
-)
-ANIMATION_NAMES = frozenset(a for _, a in ANIMATIONS) | frozenset(MORE_ANIMATIONS)
 
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 _ID = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
@@ -98,7 +92,7 @@ def log_command(action: str, ids, now=None, **detail) -> None:
             else:
                 items.append(entry)
             store.set("activity", items[-ACTIVITY_KEEP:])
-    except Exception:  # noqa: BLE001
+    except Exception:
         logger.exception("Couldn't record %s on %s", action, ids)
 
 
@@ -107,7 +101,7 @@ def activity() -> list[dict]:
     items = list(app_state(APP).get("activity") or [])
     try:
         by_id = {c["id"]: c["name"] for c in controllers()}
-    except Exception:  # noqa: BLE001 - the log is still useful without names
+    except Exception:
         by_id = {}
     return [dict(e, names=[by_id.get(i, i) for i in e.get("ids", [])]) for e in reversed(items)]
 
@@ -162,7 +156,6 @@ PARAMS = {
     "motionless": (("1", "Length", "length"),),
     "smooth": (("0", "Length", "length"), ("1", "SECTION_SPACING", "spacing")),
 }
-PARAM_MAX = 200
 
 
 def params_json(animation: str, extra) -> dict:
@@ -469,49 +462,6 @@ def library() -> list[dict]:
 
 # ---------------------------------------------------------------- writes
 
-_undo: dict[str, list[dict]] = {}
-_undo_order: list[str] = []
-_undo_lock = threading.Lock()
-
-
-def _snapshot(ids) -> list[dict]:
-    out = []
-    for cid in ids:
-        try:
-            s = state(cid)
-        except cloud.CloudError:
-            continue
-        out.append({"id": cid, "on": s["on"], "raw": s["raw"]})
-    return out
-
-
-def _restore(snapshot) -> None:
-    Pattern = _pattern_cls()
-    for item in snapshot:
-        cid = item["id"]
-        if item.get("raw"):
-            cloud.write(lambda c, cid=cid, raw=item["raw"]: c.play_pattern(cid, Pattern.from_api(copy.deepcopy(raw))),
-                        invalidate=(f"state:{cid}",))
-            _mark_playing({cid: item["raw"].get("id")})
-        if not item["on"]:
-            cloud.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",))
-
-
-def _keep_undo(snapshot) -> str:
-    token = uuid.uuid4().hex
-    with _undo_lock:
-        _undo[token] = snapshot
-        _undo_order.append(token)
-        while len(_undo_order) > 20:
-            _undo.pop(_undo_order.pop(0), None)
-    return token
-
-
-def _play(ids, pattern) -> None:
-    for cid in ids:
-        cloud.write(lambda c, cid=cid: c.play_pattern(cid, pattern), invalidate=(f"state:{cid}",))
-    _mark_playing({cid: getattr(pattern, "id", None) for cid in ids})
-
 
 _playing_lock = threading.Lock()
 
@@ -549,22 +499,6 @@ def note_outside_plays(now=None) -> list[str]:
     return counted
 
 
-def play(ids, ref, *, brightness=None) -> dict:
-    """Play ``ref`` on ``ids``; ``brightness`` (1-100 %) overrides the pattern's own."""
-    ids = check_ids(ids)
-    pattern = _resolve(ref)
-    if brightness is not None:
-        pattern.brightness = round(_clamp(brightness, 1, 100, "brightness") * 255 / 100)
-        if pattern.raw:  # to_api() sends raw as-is
-            pattern.raw = dict(pattern.raw, brightness=pattern.brightness)
-    snapshot = _snapshot(ids)
-    _play(ids, pattern)
-    log_command("play", ids, pattern=pattern.name)
-    _end_dark()
-    record_play(getattr(pattern, "id", None))
-    return {"undo": _keep_undo(snapshot), "name": pattern.name, "on": names(ids)}
-
-
 PLAYS_KEEP = 500
 _plays_lock = threading.Lock()
 
@@ -589,79 +523,23 @@ def plays() -> dict:
     return dict(app_state(APP).get("plays") or {})
 
 
-def undo(token: str) -> dict:
-    with _undo_lock:
-        snapshot = _undo.pop(str(token), None)
-    if snapshot is None:
-        raise Invalid("nothing to undo")
-    _restore(snapshot)
-    log_command("undo", [s["id"] for s in snapshot])
-    return {"restored": [s["id"] for s in snapshot]}
-
-
-def live(ids, spec, *, start: bool = False) -> dict:
-    """Push the design being edited straight to the lights.
-
-    ``start`` marks the first push of a "Show on house" try: what the lights
-    were doing is kept so "Back" (``undo``) can put it back, including off.
-    """
-    ids = check_ids(ids)
-    pattern = pattern_from_spec(spec, pattern_id=str(uuid.uuid4()))
-    snapshot = _snapshot(ids) if start else None
-    _play(ids, pattern)
-    log_command("live", ids, pattern=pattern.name or None)
-    _end_dark()
-    out = {"on": names(ids)}
-    if snapshot is not None:
-        out["undo"] = _keep_undo(snapshot)
-    return out
-
-
-def power(ids, on: bool, *, admin: bool, now=None) -> dict:
-    ids = check_ids(ids)
-    for cid in ids:
-        cloud.write(lambda c, cid=cid: c.set_on_state(cid, bool(on)), invalidate=(f"state:{cid}",))
-    log_command("on" if on else "off", ids)
-    if on:
-        _end_dark()
-    if on and not admin:
-        _guest_keep_on(ids, now)
-    if not on:
-        _drop_until(ids)
-    return {"on": bool(on)}
-
-
-def brightness(ids, pct) -> dict:
-    """Replay each controller's current pattern at ``pct`` percent.
-
-    Controllers that are off are left off: replaying a pattern turns a
-    controller on, and a brightness nudge mustn't do that.
-    """
-    ids = check_ids(ids)
-    pct = _clamp(pct, 1, 100, "brightness")
-    level = round(pct * 255 / 100)
-    Pattern = _pattern_cls()
-    changed = []
-    for cid in ids:
-        current = state(cid)
-        raw = current["raw"]
-        if not raw or not current["on"]:
-            continue
-        raw = dict(raw, brightness=level)
-        cloud.write(lambda c, cid=cid, raw=raw: c.play_pattern(cid, Pattern.from_api(raw)),
-                    invalidate=(f"state:{cid}",))
-        changed.append(cid)
-    if changed:
-        log_command("brightness", changed, level=round(pct))
-    return {"brightness": level, "changed": changed}
-
-
 # ---------------------------------------------------------------- keep on until
 
-def _local_now(now=None) -> dt.datetime:
-    from django.utils import timezone
+def _zone():
+    """The hub's zone as the runtime got it (``BDH_TIME_ZONE``, Django's ``TIME_ZONE`` too)."""
+    try:
+        return ZoneInfo(os.environ.get("BDH_TIME_ZONE") or "UTC")
+    except (ZoneInfoNotFoundError, ValueError):
+        return dt.timezone.utc
 
-    return timezone.localtime(now or timezone.now())
+
+def _local_now(now=None) -> dt.datetime:
+    zone = _zone()
+    if now is None:
+        return dt.datetime.now(zone)
+    if now.tzinfo is None:
+        raise ValueError("now must be aware")
+    return now.astimezone(zone)
 
 
 def guest_deadline(now=None) -> dt.datetime:
@@ -679,73 +557,30 @@ def _next_at(hhmm: str, now) -> dt.datetime:
     return at if at > now else at + dt.timedelta(days=1)
 
 
-def until() -> dict | None:
-    return app_state(APP).get("until")
+#: Bumped when "keep on until" / "lights off tonight" change meaning. 3: hub commands arm them,
+#: per controller; rules saved by 0.2 (armed from the app's own pages) are dropped once.
+RULES_VERSION = 3
 
 
-def set_until(ids, hhmm, *, admin: bool, now=None) -> dict | None:
-    """Keep ``ids`` on until ``hhmm`` (next occurrence), then turn them off.
+def drop_legacy_rules() -> bool:
+    """Drop "keep on until" and "lights off tonight" saved before hub commands armed them, once.
 
-    Guests are held to :func:`guest_deadline` and can't clear the limit.
+    Runs before every read of either rule (so before anything arms a new one) and on the
+    worker's tick: a rule armed by a hub command right after an upgrade is never dropped.
     """
-    ids = check_ids(ids)
-    now = _local_now(now)
     store = app_state(APP)
-    if hhmm in (None, ""):
-        if not admin:
-            raise Forbidden("Guests can't remove the time limit")
-        store.delete("until")
-        return None
-    at = _next_at(hhmm, now)
-    if not admin:
-        at = min(at, guest_deadline(now))
-    value = {"at": at.isoformat(), "from": now.isoformat(), "ids": ids, "guest": not admin}
-    store.set("until", value)
-    return value
-
-
-def _guest_keep_on(ids, now=None) -> None:
-    """A guest turned lights on: make sure they go off by the guest deadline."""
-    now = _local_now(now)
-    deadline = guest_deadline(now)
-    current = until()
-    if current and dt.datetime.fromisoformat(current["at"]) <= deadline:
-        merged = sorted(set(current["ids"]) | set(ids))
-        if merged != sorted(current["ids"]):
-            app_state(APP).set("until", dict(current, ids=merged))
-        return
-    app_state(APP).set("until", {"at": deadline.isoformat(), "from": now.isoformat(),
-                                 "ids": list(ids), "guest": True})
-
-
-def _drop_until(ids) -> None:
-    current = until()
-    if not current:
-        return
-    left = [i for i in current["ids"] if i not in ids]
-    if left:
-        app_state(APP).set("until", dict(current, ids=left))
-    else:
-        app_state(APP).delete("until")
-
-
-def enforce_until(now=None) -> bool:
-    """Turn lights off when their time is up. True if it did."""
-    current = until()
-    if not current:
+    if store.get("rules_version") == RULES_VERSION:
         return False
-    now = _local_now(now)
-    if dt.datetime.fromisoformat(current["at"]) > now:
-        return False
-    for cid in current["ids"]:
-        try:
-            cloud.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",))
-        except cloud.CloudError:
-            logger.warning("Couldn't turn %s off at the time limit; will retry", cid)
-            return False
-    log_command("off", current["ids"], source="keep on until")
-    app_state(APP).delete("until")
+    store.delete("until")
+    store.delete("dark")
+    store.set("rules_version", RULES_VERSION)
+    logger.info("Dropped keep-on and lights-off rules from an older version; set them again on the hub")
     return True
+
+
+def until() -> dict | None:
+    drop_legacy_rules()
+    return app_state(APP).get("until")
 
 
 # ---------------------------------------------------------------- autopilot and its schedule
@@ -963,7 +798,7 @@ def _site():
         return None
     try:
         where = location()
-    except Exception:  # noqa: BLE001 - no settings store yet
+    except Exception:
         return None
     return where if where and where.has_coordinates else None
 
@@ -980,58 +815,13 @@ def sunset_today(now=None) -> dt.datetime | None:
 
 def dark() -> dict | None:
     """``{"until": iso}`` while the lights are being kept off for the night."""
+    drop_legacy_rules()
     return app_state(APP).get("dark")
 
 
 def _morning(now) -> dt.datetime:
     at = now.replace(hour=NIGHT_ENDS.hour, minute=NIGHT_ENDS.minute, second=0, microsecond=0)
     return at if at > now else at + dt.timedelta(days=1)
-
-
-def set_dark(on: bool, now=None) -> dict | None:
-    """Keep every controller off until morning (``on``), or let the schedule run again."""
-    store = app_state(APP)
-    if not on:
-        store.delete("dark")
-        return None
-    now = _local_now(now)
-    value = {"until": _morning(now).isoformat(), "from": now.isoformat()}
-    store.set("dark", value)
-    ids = [c["id"] for c in controllers()]
-    for cid in ids:
-        cloud.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",))
-    log_command("off", ids, source="lights off tonight")
-    _drop_until(ids)
-    return value
-
-
-def _end_dark() -> None:
-    # Someone turned lights on by hand: that beats "lights off tonight".
-    if dark():
-        app_state(APP).delete("dark")
-
-
-def enforce_dark(now=None) -> bool:
-    """While "lights off tonight" is set, turn off anything that comes on. True if it did."""
-    current = dark()
-    if not current:
-        return False
-    now = _local_now(now)
-    if dt.datetime.fromisoformat(current["until"]) <= now:
-        app_state(APP).delete("dark")
-        return False
-    did = False
-    for c in controllers():
-        cid = c["id"]
-        try:
-            if not state(cid)["on"]:
-                continue
-            cloud.write(lambda cl, cid=cid: cl.set_on_state(cid, False), invalidate=(f"state:{cid}",))
-            log_command("off", [cid], source="lights off tonight")
-            did = True
-        except cloud.CloudError:
-            logger.warning("Couldn't keep %s off for the night; will retry", cid)
-    return did
 
 
 # --- autopilot off-time backstop
@@ -1056,46 +846,6 @@ def _autopilot_off_due(s, now) -> tuple[dt.date, dt.datetime] | None:
     day = night + dt.timedelta(days=1) if off < NIGHT_ENDS else night
     at = dt.datetime.combine(day, off, tzinfo=now.tzinfo)
     return night, at + dt.timedelta(minutes=getattr(w, "off_offset_minutes", 0) or 0) + AUTOPILOT_OFF_GRACE
-
-
-def enforce_autopilot_off(now=None) -> list[str]:
-    """Once a night, after Autopilot's off time, turn off its controllers that are still on.
-
-    Lights under an active "keep on until" are left to that. Returns the ids turned off.
-    """
-    now = _local_now(now)
-    s = _settings()
-    known = {c["id"] for c in controllers()}
-    ids = [cid for cid in s.device_ids if cid in known]
-    due = _autopilot_off_due(s, now) if ids else None
-    if due is None:
-        return []
-    night, at = due
-    morning = dt.datetime.combine(night + dt.timedelta(days=1), NIGHT_ENDS, tzinfo=now.tzinfo)
-    store = app_state(APP)
-    if not at <= now < morning or store.get("autopilot_off_last") == night.isoformat():
-        return []
-    current = until()
-    kept = set(current["ids"]) if current and dt.datetime.fromisoformat(current["at"]) > now else set()
-    done = []
-    for cid in ids:
-        if cid in kept:
-            continue
-        try:
-            if not state(cid)["on"]:
-                continue
-            cloud.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",))
-        except cloud.CloudError:
-            logger.warning("Couldn't turn %s off after Autopilot's off time; will retry", cid)
-            if done:
-                log_command("off", done, source="autopilot backstop")
-            return done
-        done.append(cid)
-    if done:
-        logger.info("Autopilot left %s on after its off time; turned off", done)
-        log_command("off", done, source="autopilot backstop")
-    store.set("autopilot_off_last", night.isoformat())
-    return done
 
 
 # --- the schedule
@@ -1205,80 +955,6 @@ def _apply_schedule(s, *, on_offset=None, off_time=None, admin: bool, now=None) 
                           f"{after.strftime('%H:%M')} — pick a later off time")
     s.schedule = w
     return changed
-
-
-def _save(s) -> None:
-    cloud.write(lambda c: c.update_events_settings(s), invalidate=("autopilot:",))
-    w = s.schedule
-    log_command("autopilot", list(s.device_ids), off=getattr(w, "off_time", None),
-                on_offset=getattr(w, "on_offset_minutes", None))
-
-
-def set_schedule(*, on_offset=None, off_time=None, dark_tonight=None, admin: bool, now=None) -> dict:
-    """Change tonight's schedule. Anyone can; a guest's off time must be after tonight's on time
-    and no later than ``GUEST_LAST``."""
-    if on_offset is None and off_time is None and dark_tonight is None:
-        raise Invalid("nothing to change")
-    if on_offset is not None or off_time is not None:
-        s = copy.deepcopy(_settings(ttl=0))
-        if _apply_schedule(s, on_offset=on_offset, off_time=off_time, admin=admin, now=now):
-            _save(s)
-    if dark_tonight is not None:
-        set_dark(bool(dark_tonight), now)
-    return schedule(now)
-
-
-def set_autopilot(changes, *, admin: bool) -> dict:
-    """Change the Autopilot settings (admins only). Returns the settings as saved."""
-    if not admin:
-        raise Forbidden("Only a hub admin can change Autopilot")
-    if not isinstance(changes, dict) or not changes:
-        raise Invalid("nothing to change")
-    known = {"enabled", "device_ids", "allow_static", "allow_animated", "brightness",
-             "add_categories", "remove_categories", "schedule"}
-    unknown = set(changes) - known
-    if unknown:
-        raise Invalid(f"can't change {', '.join(sorted(unknown))}")
-    s = copy.deepcopy(_settings(ttl=0))
-    store = app_state(APP)
-    if "device_ids" in changes:
-        s.device_ids = check_ids(changes["device_ids"])
-    if "enabled" in changes:
-        if not changes["enabled"]:
-            if s.device_ids:
-                store.set("autopilot_devices", list(s.device_ids))
-            s.device_ids = []
-        elif not s.device_ids:
-            mine = [c["id"] for c in controllers()]
-            kept = [i for i in (store.get("autopilot_devices") or []) if i in mine]
-            s.device_ids = kept or mine
-            s.setup_yet = True
-    if "allow_static" in changes:
-        s.allow_static_patterns = bool(changes["allow_static"])
-    if "allow_animated" in changes:
-        s.allow_animated_patterns = bool(changes["allow_animated"])
-    if not (s.allow_static_patterns or s.allow_animated_patterns):
-        raise Invalid("Autopilot needs static or animated patterns, or both")
-    if "brightness" in changes:
-        s.brightness = round(_clamp(changes["brightness"], 1, 100, "brightness") * 255 / 100)
-    if "add_categories" in changes or "remove_categories" in changes:
-        valid = {c.id for c in _categories()}
-        add, remove = changes.get("add_categories") or [], changes.get("remove_categories") or []
-        if not isinstance(add, list) or not isinstance(remove, list):
-            raise Invalid("categories must be a list")
-        bad = [str(i) for i in add if str(i) not in valid]
-        if bad:
-            raise Invalid(f"unknown category {bad[0]!r}")
-        ids = [i for i in s.category_ids if i not in {str(r) for r in remove}]
-        ids += [str(i) for i in add if str(i) not in ids]
-        s.category_ids = ids
-    if "schedule" in changes:
-        sch = changes["schedule"]
-        if not isinstance(sch, dict):
-            raise Invalid("schedule must be an object")
-        _apply_schedule(s, on_offset=sch.get("on_offset"), off_time=sch.get("off_time"), admin=True)
-    _save(s)
-    return _settings_json(s)
 
 
 # ---------------------------------------------------------------- schedules
@@ -1744,61 +1420,6 @@ def _timer_data(s: dict):
     return td
 
 
-def _settled(hg: str, tid: str, predicate=None):
-    async def wait(client):
-        return await client.wait_for_timer(hg, tid, predicate, timeout=TIMER_WAIT)
-    return wait
-
-
-async def _listed(client, hg: str) -> dict:
-    return {t.id: t for t in await client.timers_by_homegroup(hg)}
-
-
-def _create(hg: str, cid: str, tid: str, s: dict, td) -> None:
-    async def go(client):
-        if tid not in await _listed(client, hg):  # a retry after the first try went through
-            await client.create_timer(cid, hg, name=s["name"], on_time=td.on_time, off_time=td.off_time,
-                                      pattern=s["pattern"], timer_type=td.timer_type,
-                                      days_of_week=td.days_of_week, start_date=td.start_date,
-                                      end_date=td.end_date, on_offset_minutes=td.on_offset_minutes,
-                                      timer_id=tid)
-        await _settled(hg, tid)(client)
-    cloud.write(go, invalidate=("timers",))
-
-
-def _update(hg: str, cid: str, timer, s: dict, td) -> None:
-    from pygemstone import Timer
-
-    sent = (s["name"], td.to_api(), s["pattern"].id)
-
-    def landed(t):
-        return t.timer_data is not None and (t.name, t.timer_data.to_api(),
-                                             t.pattern.id if t.pattern else "") == sent
-
-    async def go(client):
-        # Sent enabled: the cloud re-enables on every update anyway, and
-        # pygemstone's own disable-after-update would be a second, unwaited write.
-        await client.update_timer(Timer(id=timer.id, name=s["name"], homegroup_id=hg, assignee_id=cid,
-                                        enabled=True, timer_data=td, pattern=s["pattern"]))
-        await _settled(hg, timer.id, landed)(client)
-    cloud.write(go, invalidate=("timers",))
-
-
-def _enable(hg: str, cid: str, tid: str, enabled: bool) -> None:
-    async def go(client):
-        await client.set_timer_enabled(cid, tid, enabled)
-        await _settled(hg, tid, lambda t: t.enabled == enabled)(client)
-    cloud.write(go, invalidate=("timers",))
-
-
-def _delete(hg: str, cid: str, tid: str) -> None:
-    async def go(client):
-        if tid in await _listed(client, hg):
-            await client.delete_timer(cid, tid)
-        await client.wait_for_timer(hg, tid, present=False, timeout=TIMER_WAIT)
-    cloud.write(go, invalidate=("timers",))
-
-
 def check_save(body: dict, now=None) -> dict:
     """Check an edit before it's saved (fast, so the editor gets errors straight away)."""
     s = _check_schedule(body)
@@ -1810,32 +1431,6 @@ def check_save(body: dict, now=None) -> dict:
     return s
 
 
-def save_schedule(s: dict) -> None:
-    """Write a checked schedule: one timer per light, one write at a time."""
-    hg = homegroup_id()
-    members = _members(s["id"])[1] if s["id"] else {}
-    td = _timer_data(s)
-    want = (s["name"], json.dumps(td.to_api(), sort_keys=True), s["pattern"].id)
-    for cid, timer in members.items():
-        if cid not in s["lights"]:
-            _delete(hg, cid, timer.id)
-    for cid in s["lights"]:
-        timer = members.get(cid)
-        if timer is None:
-            tid = str(uuid.uuid4())
-            _create(hg, cid, tid, s, td)
-            enabled = True
-        else:
-            tid = timer.id
-            enabled = timer.enabled
-            if _timer_key(timer) != want:
-                _update(hg, cid, timer, s, td)
-                enabled = True
-        if enabled != s["enabled"]:
-            _enable(hg, cid, tid, s["enabled"])
-    cloud.forget("timers")
-
-
 def check_toggle(sid: str, enabled: bool, now=None) -> dict:
     s, _ = _members(str(sid or ""))
     if enabled:
@@ -1843,73 +1438,7 @@ def check_toggle(sid: str, enabled: bool, now=None) -> dict:
     return s
 
 
-def toggle_schedule(sid: str, enabled: bool) -> None:
-    hg = homegroup_id()
-    for cid, timer in _members(sid)[1].items():
-        if timer.enabled != enabled:
-            _enable(hg, cid, timer.id, enabled)
-    cloud.forget("timers")
-
-
-def delete_schedule(sid: str) -> None:
-    hg = homegroup_id()
-    for cid, timer in _members(sid)[1].items():
-        _delete(hg, cid, timer.id)
-    cloud.forget("timers")
-
-
 # --- the background job
-
-_job_lock = threading.Lock()
-_job: dict = {}
-
-
-def _spawn(fn) -> None:
-    threading.Thread(target=fn, name="gemstone-schedules", daemon=True).start()
-
-
-def job() -> dict | None:
-    """The last schedule change: ``{id, what, state: running|done|error, error}``."""
-    with _job_lock:
-        return dict(_job) if _job else None
-
-
-def start_job(what: str, fn, *args) -> dict:
-    """Run a schedule write in the background (it can take longer than a request may)."""
-    with _job_lock:
-        if _job.get("state") == "running":
-            raise Invalid("Still saving the last change — try again in a moment")
-        _job.clear()
-        _job.update(id=uuid.uuid4().hex, what=what, state="running", error=None)
-        jid = _job["id"]
-
-    def run():
-        error = None
-        try:
-            fn(*args)
-        except (Invalid, NotFound) as exc:
-            error = str(exc)
-        except cloud.NotConfigured:
-            error = "Gemstone isn't set up yet"
-        except cloud.CloudError as exc:
-            logger.warning("Schedule %s failed: %s", what, exc)
-            error = "Gemstone didn't confirm the change — check the schedule and try again"
-        except Exception:
-            logger.exception("Schedule %s failed", what)
-            error = "Something went wrong saving that"
-        finally:
-            if threading.current_thread() is not threading.main_thread():
-                try:
-                    from django.db import connection
-
-                    connection.close()
-                except Exception:
-                    logger.debug("Couldn't close the job's DB connection", exc_info=True)
-        with _job_lock:
-            if _job.get("id") == jid:
-                _job.update(state="error" if error else "done", error=error)
-    _spawn(run)
-    return job()
 
 
 # ---------------------------------------------------------------- designs and folders
@@ -1922,36 +1451,6 @@ def _owner_id() -> str:
     async def fetch(client):
         return (await client.account_profile()).id
     return cloud.read("owner", 3600, fetch)
-
-
-def _create_folder(name: str):
-    now_ms = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000)
-    folder_id = str(uuid.uuid4())
-    body = {"folderId": folder_id, "ownerId": _owner_id(), "name": name, "icon": "file_folder",
-            "backgroundColor": 0, "isSynchronized": True, "createdAt": now_ms, "newFolder": True}
-    folder = cloud.write(lambda c: c.save_folder(folder_id, body), invalidate=("folders", "ours"))
-    return folder.folder_id or folder_id
-
-
-def guest_folder_id(create: bool = True) -> str | None:
-    for f in _folder_list():
-        if f.name == GUEST_FOLDER and not f.gemstone_managed and not f.hidden:
-            return f.folder_id
-    if not create:
-        return None
-    return _create_folder(GUEST_FOLDER)
-
-
-def new_folder(name: str) -> dict:
-    name = " ".join(str(name or "").split())[:40]
-    if not name:
-        raise Invalid("give the folder a name")
-    if name == GUEST_FOLDER:
-        raise Invalid("that name is kept for guest designs")
-    for f in _folder_list():
-        if f.name.lower() == name.lower() and not f.gemstone_managed:
-            return {"id": f.folder_id, "name": f.name}
-    return {"id": _create_folder(name), "name": name}
 
 
 def _clean_name(name) -> str:
@@ -1967,158 +1466,6 @@ def _design(design_id) -> dict | None:
     return None
 
 
-def save_design(spec, *, admin: bool, design_id: str = "", folder_id: str = "",
-                name: str = "", now=None) -> dict:
-    """Save the design being edited; called on every change (auto-save).
-
-    Guests always save into "Guest designs" and can only update their own
-    folder's designs. Admins also pick the folder. Everyone names their design.
-    """
-    design_id = str(design_id or "")
-    if design_id and not _ID.match(design_id):
-        raise Invalid("bad design id")
-    existing = _design(design_id)
-    guest_id = guest_folder_id(create=not admin)
-    if not admin:
-        folder_id = guest_id
-        if existing and existing["folder"] != guest_id:
-            existing, design_id = None, ""  # a guest can't edit the house's own designs
-        name = _clean_name(name) or (existing or {}).get("name") or "Untitled"
-    else:
-        folders = {f.folder_id: f for f in _folder_list()}
-        if not folder_id:
-            folder_id = existing["folder"] if existing else ""
-        if not folder_id:
-            folder_id = _house_folder_id()
-            folders = {f.folder_id: f for f in _folder_list()}
-        folder = folders.get(folder_id)
-        if folder is None or folder.gemstone_managed:
-            raise Invalid("pick one of your own folders")
-        name = _clean_name(name) or (existing or {}).get("name") or "Untitled"
-    if not existing:
-        design_id = ""
-    moved_from = existing["folder"] if existing and existing["folder"] != folder_id else None
-    if moved_from:
-        design_id = ""
-    pattern = pattern_from_spec(spec, name=name, pattern_id=design_id or str(uuid.uuid4()))
-    cloud.write(lambda c: c.save_pattern(folder_id, pattern), invalidate=("ours",))
-    if moved_from:
-        old = existing["id"]
-        cloud.write(lambda c: c.delete_pattern(moved_from, old), invalidate=("ours",))
-    folder_name = next((f.name for f in _folder_list() if f.folder_id == folder_id), "")
-    _remember({"id": pattern.id, "name": pattern.name, "colors": pattern.colors,
-               "animation": pattern.animation, "brightness": pattern.brightness,
-               "speed": pattern.speed, "direction": pattern.direction, "backgroundColor": 0})
-    return {"id": pattern.id, "name": pattern.name, "folder": {"id": folder_id, "name": folder_name},
-            "locked": not admin}
-
-
-def _house_folder_id() -> str:
-    """The first of the house's own folders, made if there isn't one."""
-    mine = [f for f in _folder_list() if not f.gemstone_managed and f.name != GUEST_FOLDER and not f.hidden]
-    return mine[0].folder_id if mine else new_folder("Our designs")["id"]
-
-
-def set_favorite(pattern_id, fav, *, admin: bool) -> dict:
-    """Heart or un-heart a pattern.
-
-    A saved pattern just has its favourite flag changed. Hearting a library
-    pattern saves a copy into the house's folder (a guest's into "Guest
-    designs") as a favourite.
-    """
-    pid = str(pattern_id or "")
-    if not _ID.match(pid):
-        raise Invalid("pattern id missing")
-    fav = bool(fav)
-    mine = next((p for p in ours()["patterns"] if p["id"] == pid), None)
-    if mine is None:
-        lib = next((p for p in library() if p["id"] == pid), None)
-        if lib is None:
-            raise Invalid("that pattern isn't in your folders or the library")
-        if not fav:
-            return {"id": pid, "fav": False, "saved": False}
-        folder_id = _house_folder_id() if admin else guest_folder_id(create=True)
-    else:
-        folder_id = mine["folder"]
-    with _known_lock:
-        raw = copy.deepcopy(_known.get(pid))
-    if raw is None:
-        raise Invalid("that pattern isn't in your folders or the library")
-    # The copy keeps the library pattern's id, so the library list can leave out what's saved.
-    pattern = _pattern_cls().from_api(raw)
-    cloud.write(lambda c: c.save_pattern(folder_id, pattern, is_favorite=fav), invalidate=("ours",))
-    return {"id": pid, "fav": fav, "folder": folder_id, "saved": mine is None, "name": pattern.name}
-
-
 class NotFound(LookupError):
     """The design (or undo token) isn't there any more (404)."""
 
-
-DELETE_UNDO_SECONDS = 5 * 60
-_deleted_undo: dict[str, dict] = {}  # token -> {"raw", "folder", "fav", "at"}
-_deleted_lock = threading.Lock()
-
-
-def delete_design(design_id, *, admin: bool) -> dict:
-    """Delete a user-made design, keeping it briefly so it can be restored.
-
-    Gemstone's own patterns (managed folders, hearted library copies) can't be
-    deleted. Admins can delete any other design; guests only Guest designs.
-    The lights are left alone even if the design is playing.
-    """
-    pid = str(design_id or "")
-    if not _ID.match(pid):
-        raise Invalid("design id missing")
-    mine = _design(pid)
-    if mine is None:
-        raise NotFound("that design is already gone")
-    if mine.get("stock"):
-        raise Forbidden("Gemstone's own patterns can't be deleted")
-    folder_id = mine["folder"]
-    if not admin and folder_id != guest_folder_id(create=False):
-        raise Forbidden("guests can only delete guest designs")
-    with _known_lock:
-        raw = copy.deepcopy(_known.get(pid)) or {}
-    if not raw:
-        raise NotFound("that design is already gone")
-    name = mine.get("name") or raw.get("name") or "Untitled"
-    cloud.write(lambda c: c.delete_pattern(folder_id, pid), invalidate=("ours",))
-    token = uuid.uuid4().hex
-    now = time.monotonic()
-    with _deleted_lock:
-        for t in [t for t, v in _deleted_undo.items() if now - v["at"] > DELETE_UNDO_SECONDS]:
-            del _deleted_undo[t]
-        _deleted_undo[token] = {"raw": raw, "folder": folder_id, "fav": bool(mine.get("fav")), "at": now}
-    log_command("delete", [], design=pid, name=name)
-    return {"ok": True, "token": token, "name": name}
-
-
-def restore_design(token) -> dict:
-    """Put back a design :func:`delete_design` removed (within a few minutes)."""
-    with _deleted_lock:
-        item = _deleted_undo.pop(str(token or ""), None)
-    if item is None or time.monotonic() - item["at"] > DELETE_UNDO_SECONDS:
-        raise NotFound("too late to undo that")
-    pattern = _pattern_cls().from_api(copy.deepcopy(item["raw"]))
-    folder_id, fav = item["folder"], item["fav"]
-    cloud.write(lambda c: c.save_pattern(folder_id, pattern, is_favorite=fav), invalidate=("ours",))
-    _remember(item["raw"])
-    log_command("restore", [], design=pattern.id, name=pattern.name)
-    return {"ok": True, "id": pattern.id, "name": pattern.name}
-
-
-def cleanup(now=None) -> int:
-    """Delete guest designs older than ``GUEST_KEEP_DAYS``. Returns how many."""
-    folder_id = guest_folder_id(create=False)
-    if not folder_id:
-        return 0
-    now = now or dt.datetime.now(dt.timezone.utc)
-    cutoff = now - dt.timedelta(days=GUEST_KEEP_DAYS)
-    cloud.forget("ours")
-    pats = cloud.read("cleanup-scan", 0, _all_folder_patterns)
-    old = [fp for fp in pats
-           if fp.folder_id == folder_id and fp.created_at and fp.created_at < cutoff and not _deleted(fp)]
-    for fp in old:
-        pid = fp.pattern.id or fp.id
-        cloud.write(lambda c, pid=pid: c.delete_pattern(folder_id, pid), invalidate=("ours",))
-    return len(old)

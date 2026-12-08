@@ -1,15 +1,15 @@
 from bdh_sdk import INFO, ON, WARN, Status
 
-from . import cloud, service
+from .connector import reads
 
 
 def status():
-    if not cloud.configured():
+    if not reads.configured():
         return Status("Not set up", level=WARN)
     try:
-        ctrls = service.controllers()
-        states = [(c, service.public_state(c["id"])) for c in ctrls]
-    except (cloud.CloudError, cloud.NotConfigured):
+        ctrls = reads.controllers()
+        states = [(c, reads.public_state(c["id"])) for c in ctrls]
+    except (reads.CloudError, reads.NotConfigured):
         return Status("Can't reach Gemstone", level=WARN, refresh=120)
     on = [(c, s) for c, s in states if s["on"]]
     if not on:

@@ -138,11 +138,13 @@ test('Create has no lights switch; edits only go live during a try', () => {
   assert.ok(/if \(!T\) return/.test(body('pushLive')), 'pushLive must bail when the try has ended');
 });
 
-test('a try asks the server for an undo token and gives it back when it ends', () => {
-  assert.ok(/start: true/.test(body('startTry')));
+test('a try is undone by its own hub command, by correlation id, when it ends', () => {
+  const s = body('startTry');
+  assert.ok(/'gemstone_preview', \{ spec: spec\(\), start: true \}/.test(s));
+  assert.ok(/T\.undo = r\.correlation/.test(s), 'the start command\'s correlation id is the undo handle');
   const e = body('endTry');
-  assert.ok(/url\('undo'\)/.test(e) && /token: t\.undo/.test(e));
-  assert.ok(/url\('power'\)[^\n]*on: false/.test(e), 'nothing was on before: turn it back off');
+  assert.ok(/cmd\(t\.ids, 'gemstone_undo', \{ of: t\.undo \}\)/.test(e));
+  assert.ok(/cmd\(t\.ids, 'power', false\)/.test(e), 'nothing was on before: turn it back off');
 });
 
 test('leaving Create ends the try (puts the house back)', () => {

@@ -1,0 +1,236 @@
+"""The connector's background work: propose and report controllers, and run the armed automations.
+
+Every controller on the Gemstone account is proposed to the hub
+(``register``) and stays ``proposed`` until an admin connects it in
+Settings -> Connectors; only then is it reported, and only connected
+controllers are ever written to. Each pass also:
+
+- turns lights off when "keep on until" runs out;
+- keeps "lights off tonight" lights off till morning;
+- turns off Autopilot's lights it left on after its off time;
+- counts designs started somewhere else as plays;
+- deletes guest designs older than a week (daily).
+
+The automations only act on rules a hub command armed, and report what they
+changed with ``cause="connector_schedule"``. A "keep on until" or "lights off
+tonight" saved by an older version (no hub command armed it) is dropped once
+on upgrade.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import os
+import threading
+
+from bdh_sdk import appliances as ap
+from bdh_sdk.storage import app_state
+
+from . import apply, cloud, contract, core, library, snapshot
+from .write import local_id
+
+log = logging.getLogger(__name__)
+
+APP_ID = "gemstone"
+TYPE = "lights/1"
+TICK = 30
+#: Report every controller at least this often, even when nothing changed.
+REPORT_EVERY = dt.timedelta(minutes=5)
+CLEANUP_EVERY = dt.timedelta(days=1)
+#: After a failed cleanup, try again this much later.
+CLEANUP_RETRY = dt.timedelta(hours=1)
+#: Bumped when armed-rule storage changes; older rules are dropped once.
+RULES_VERSION = core.RULES_VERSION
+drop_legacy_rules = core.drop_legacy_rules
+
+OFFLINE = ap.Signal("offline", "offline", ap.CHECK, True, "Gemstone: the controller is offline")
+
+# What this process last told the hub, so signals are sent on change only.
+_said: dict = {}
+_last_values: dict = {}
+
+
+def reset():
+    """Forget what this process told the hub (tests; a new account)."""
+    _said.clear()
+    _last_values.clear()
+
+
+def _forget_unconnected(keys):
+    """A light that isn't connected now gets a full report and fresh signals when it is again."""
+    for key in [k for k in _last_values if k not in keys]:
+        del _last_values[key]
+    for sk in [k for k in _said if k[0] not in keys]:
+        del _said[sk]
+
+
+def _say(key, sig, active):
+    if _said.get((key, sig.code)) is active:
+        return
+    s = sig if active else ap.Signal(sig.code, sig.family, sig.severity, False, "")
+    if ap.signal(key, s):
+        _said[(key, sig.code)] = active
+
+
+def values(cid, online=True):
+    """The ``lights/1`` + ``gemstone.lights/1`` sensors for controller ``cid``."""
+    s = core.state(cid)
+    raw = s.get("raw") or {}
+    out = {"online": bool(online), "on": bool(s["on"])}
+    level = raw.get("brightness")
+    if isinstance(level, (int, float)) and not isinstance(level, bool) and level > 0:
+        out["brightness_pct"] = max(1, min(100, round(level * 100 / 255)))
+    pattern = s.get("pattern") or {}
+    if pattern.get("id"):
+        out["gemstone_pattern_id"] = str(pattern["id"])[:200]
+    if pattern.get("name"):
+        out["gemstone_pattern_name"] = str(pattern["name"])[:200]
+    return out
+
+
+def report(key, cid, online=True, *, cause=None, force=False, now=None):
+    now = now or dt.datetime.now(dt.timezone.utc)
+    vals = values(cid, online)
+    last = _last_values.get(key)
+    if not force and cause is None and last and last[0] == vals and now - last[1] < REPORT_EVERY:
+        return True
+    ok = ap.report(key, vals, cause=cause) if cause else ap.report(key, vals)
+    if ok:
+        _last_values[key] = (vals, now)
+    return ok
+
+
+def sync_once(now=None):
+    """Propose every controller, report the connected ones; their ``{controller id: key}``."""
+    current = cloud.credentials()
+    if not all(current):
+        return {}
+    account = cloud.account_hash(current)
+    try:
+        ctrls = core.controllers()
+    except cloud.CloudError as exc:
+        log.warning("Gemstone poll unavailable (%s)", type(exc).__name__)
+        return {}
+    connected = {}
+    for c in ctrls:
+        reg = ap.register(local_id(account, c["id"]), TYPE, (c["name"] or "Lights")[:80],
+                          identity={"brand": "Gemstone Lights", "model": None, "serial": None},
+                          extends=contract.ID)
+        snapshot.registered(account, c["id"], reg.status, reg.key)
+        if not reg.connected:
+            continue
+        connected[c["id"]] = reg.key
+        try:
+            report(reg.key, c["id"], c.get("online", True), now=now)
+        except cloud.CloudError as exc:
+            log.info("Gemstone state for %s unavailable (%s)", reg.key, type(exc).__name__)
+        _say(reg.key, OFFLINE, c.get("online") is False)
+    snapshot.forget_missing(account, {c["id"] for c in ctrls})
+    _forget_unconnected(set(connected.values()))
+    return connected
+
+
+def _automate(connected, now=None):
+    """Run the armed automations on connected controllers; report what they changed."""
+    allowed = set(connected)
+    changed = set()
+    for name, fn in (("keep-on-until", apply.enforce_until), ("lights-off-tonight", apply.enforce_dark),
+                     ("autopilot off-time", apply.enforce_autopilot_off)):
+        try:
+            changed.update(fn(now, allowed=allowed) or ())
+        except Exception:
+            log.exception("%s check failed", name)
+    for cid in sorted(changed):
+        try:
+            report(connected[cid], cid, cause="connector_schedule", now=now)
+        except Exception:
+            log.warning("Couldn't report %s after an automation", cid)
+    return sorted(changed)
+
+
+def cleanup_due(now=None) -> bool:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    nxt = app_state(APP_ID).get("cleanup_next")
+    return not nxt or dt.datetime.fromisoformat(nxt) <= now
+
+
+def run_cleanup(now=None) -> int | None:
+    """Delete old guest designs if a day has passed. Returns the count, None if not run."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if not cleanup_due(now) or not cloud.configured():
+        return None
+    store = app_state(APP_ID)
+    try:
+        count = library.cleanup(now)
+    except (cloud.CloudError, cloud.NotConfigured) as exc:
+        log.warning("Guest design cleanup failed: %s", exc)
+        store.set("cleanup_next", (now + CLEANUP_RETRY).isoformat())
+        return None
+    store.set("cleanup_next", (now + CLEANUP_EVERY).isoformat())
+    store.set("cleanup_last", {"at": now.isoformat(), "deleted": count})
+    if count:
+        log.info("Deleted %d guest design(s) older than %d days", count, core.GUEST_KEEP_DAYS)
+    return count
+
+
+def tick(now=None):
+    try:
+        drop_legacy_rules()
+    except Exception:
+        log.exception("legacy rule check failed")
+    connected = {}
+    try:
+        connected = sync_once(now)
+    except Exception as exc:
+        log.error("Gemstone poll failed (%s)", type(exc).__name__)
+    if connected:
+        _automate(connected, now)
+    try:
+        run_cleanup(now)
+    except Exception:
+        log.exception("guest cleanup failed")
+    try:
+        if cloud.configured():
+            core.note_outside_plays(now)
+    except Exception:
+        log.exception("outside play check failed")
+    return connected
+
+
+# -- the thread ----------------------------------------------------------------------------------
+
+_wake = threading.Event()
+_started = None
+_start_lock = threading.Lock()
+
+
+def poke():
+    _wake.set()
+
+
+def _run(stop):
+    # Let the server finish starting before the first cloud call.
+    _wake.wait(20)
+    while not stop.is_set():
+        _wake.clear()
+        tick()
+        _wake.wait(TICK)
+
+
+def should_start():
+    """Only inside this app's container: never in tests, migrations or hub_smoke."""
+    if os.environ.get("BDH_GEMSTONE_WORKER", "").lower() in ("0", "false", "off", "no"):
+        return False
+    return os.environ.get("BDH_APP_ID") == APP_ID
+
+
+def start():
+    """Start the worker thread once, when :func:`should_start`."""
+    global _started
+    with _start_lock:
+        if _started is not None or not should_start():
+            return None
+        _started = threading.Event()
+    threading.Thread(target=_run, args=(_started,), name="gemstone-worker", daemon=True).start()
+    return _started

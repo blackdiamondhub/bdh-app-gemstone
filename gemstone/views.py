@@ -1,12 +1,15 @@
 import json
 import logging
 
+from bdh_sdk import appliances as ap
 from bdh_sdk import is_admin
 from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import render
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from . import cloud, layout, service, worker
+from . import layout
+from .connector import reads
 
 log = logging.getLogger(__name__)
 MAX_UPLOAD = 9 * 1024 * 1024
@@ -25,24 +28,24 @@ def _error(msg, status=400):
 
 
 def _guarded(fn):
-    """Turn the service's errors into JSON responses."""
+    """Turn the connector's errors into JSON responses."""
     def wrapper(request, *args, **kwargs):
-        token = service.actor.set("admin" if is_admin(request) else "guest")
+        token = reads.actor.set("admin" if is_admin(request) else "guest")
         try:
             return fn(request, *args, **kwargs)
-        except cloud.NotConfigured:
+        except reads.NotConfigured:
             return _error("Gemstone isn't set up yet — an admin needs to enter the account in Settings", 409)
-        except (service.Forbidden, PermissionError) as exc:
+        except (reads.Forbidden, PermissionError) as exc:
             return _error(exc, 403)
-        except service.NotFound as exc:
+        except reads.NotFound as exc:
             return _error(exc, 404)
-        except (service.Invalid, layout.Invalid) as exc:
+        except (reads.Invalid, layout.Invalid) as exc:
             return _error(exc, 400)
-        except cloud.CloudError as exc:
+        except reads.CloudError as exc:
             log.warning("Gemstone cloud error: %s", exc)
             return _error("Gemstone didn't respond — try again in a moment", 502)
         finally:
-            service.actor.reset(token)
+            reads.actor.reset(token)
     wrapper.__name__ = fn.__name__
     wrapper.__doc__ = fn.__doc__
     return wrapper
@@ -50,42 +53,44 @@ def _guarded(fn):
 
 def _admin_only(request):
     if not is_admin(request):
-        raise service.Forbidden("Only a hub admin can do that")
+        raise reads.Forbidden("Only a hub admin can do that")
 
 
 def _controller_json(c):
     data = layout.get(c["id"])
-    return dict(c, layout=data)
+    hub = reads.hub(c["id"])
+    # "connected" controls work; anything else shows its readings with the controls off.
+    return dict(c, layout=data, key=hub["key"], hub=hub["status"], connected=hub["status"] == "connected")
 
 
 def _state(request):
     admin = is_admin(request)
-    out = {"admin": admin, "configured": cloud.configured(), "guest_folder": service.GUEST_FOLDER,
-           "guest_last": service.GUEST_LAST.strftime("%H:%M"),
-           "guest_fallback": service.GUEST_FALLBACK.strftime("%H:%M"), "keep_days": service.GUEST_KEEP_DAYS,
-           "animations": [{"label": a, "name": n} for a, n in service.ANIMATIONS],
-           "more_animations": list(service.MORE_ANIMATIONS), "controllers": [], "until": None}
+    out = {"admin": admin, "configured": reads.configured(), "guest_folder": reads.GUEST_FOLDER,
+           "guest_last": reads.GUEST_LAST.strftime("%H:%M"),
+           "guest_fallback": reads.GUEST_FALLBACK.strftime("%H:%M"), "keep_days": reads.GUEST_KEEP_DAYS,
+           "animations": [{"label": a, "name": n} for a, n in reads.ANIMATIONS],
+           "more_animations": list(reads.MORE_ANIMATIONS), "controllers": [], "until": None}
     if not out["configured"]:
         return out
     try:
-        ctrls = service.controllers()
-        out["controllers"] = [dict(_controller_json(c), state=service.public_state(c["id"])) for c in ctrls]
-        out["until"] = service.until()
-        out["guest_deadline"] = service.guest_deadline().isoformat()
-    except cloud.CloudError as exc:
+        ctrls = reads.controllers()
+        out["controllers"] = [dict(_controller_json(c), state=reads.public_state(c["id"])) for c in ctrls]
+        out["until"] = reads.until()
+        out["guest_deadline"] = reads.guest_deadline().isoformat()
+    except reads.CloudError as exc:
         out["error"] = "Can't reach Gemstone right now"
         log.warning("state: %s", exc)
         return out
     # Autopilot is a nice-to-have on Tonight: don't let it break the page.
     try:
-        out["schedule"] = service.schedule()
-        out["tonight_event"] = service.tonight_event()
-    except (cloud.CloudError, service.Invalid) as exc:
+        out["schedule"] = reads.schedule()
+        out["tonight_event"] = reads.tonight_event()
+    except (reads.CloudError, reads.Invalid) as exc:
         log.warning("state (autopilot): %s", exc)
     # Same for schedules (names and times only: guests see this too).
     try:
-        out["schedule_now"] = service.schedule_now()
-    except (cloud.CloudError, service.Invalid, service.NotFound) as exc:
+        out["schedule_now"] = reads.schedule_now()
+    except (reads.CloudError, reads.Invalid, reads.NotFound) as exc:
         log.warning("state (schedules): %s", exc)
     return out
 
@@ -111,119 +116,101 @@ def state(request):
 @require_GET
 @_guarded
 def library(request):
-    return JsonResponse({"patterns": service.library()})
+    return JsonResponse({"patterns": reads.library_patterns()})
 
 
 @require_GET
 @_guarded
 def ours(request):
-    data = service.ours()
-    data = dict(data, plays=service.plays())
+    data = reads.ours()
+    data = dict(data, plays=reads.plays())
     if not is_admin(request):
         # Guests see the house's folders, but only save into their own.
         data = dict(data, folders=[dict(f, locked=not f["guest"]) for f in data["folders"]])
     return JsonResponse(data)
 
 
-@require_POST
-@_guarded
-def play(request):
-    b = _body(request)
-    return JsonResponse(service.play(b.get("ids"), b.get("pattern")))
-
-
-@require_POST
-@_guarded
-def undo(request):
-    return JsonResponse(service.undo(_body(request).get("token", "")))
-
-
-@require_POST
-@_guarded
-def power(request):
-    b = _body(request)
-    out = service.power(b.get("ids"), bool(b.get("on")), admin=is_admin(request))
-    worker.poke()
-    return JsonResponse(out)
-
-
-@require_POST
-@_guarded
-def brightness(request):
-    b = _body(request)
-    return JsonResponse(service.brightness(b.get("ids"), b.get("brightness")))
-
-
-@require_POST
-@_guarded
-def until(request):
-    b = _body(request)
-    out = service.set_until(b.get("ids"), b.get("at"), admin=is_admin(request))
-    worker.poke()
-    return JsonResponse({"until": out})
-
-
-@require_POST
-@_guarded
-def schedule(request):
-    b = _body(request)
-    dark = b.get("dark")
-    out = service.set_schedule(on_offset=b.get("on_offset"), off_time=b.get("off_time"),
-                               dark_tonight=None if dark is None else bool(dark),
-                               admin=is_admin(request))
-    worker.poke()
-    return JsonResponse({"schedule": out})
-
-
-@require_http_methods(["GET", "POST"])
+@require_GET
 @_guarded
 def autopilot_api(request):
     _admin_only(request)
-    if request.method == "GET":
-        return JsonResponse(service.autopilot())
-    return JsonResponse({"settings": service.set_autopilot(_body(request), admin=True)})
+    return JsonResponse(reads.autopilot())
 
 
 @require_GET
 @_guarded
 def plan(request):
-    """The Plan tab: schedules, what's coming up, and the last save's progress (admins only)."""
+    """The Plan tab: schedules and what's coming up (admins only)."""
     _admin_only(request)
     try:
-        days = int(request.GET.get("days", service.PLAN_DAYS[0]))
+        days = int(request.GET.get("days", reads.PLAN_DAYS[0]))
     except ValueError:
-        days = service.PLAN_DAYS[0]
-    if days not in service.PLAN_DAYS:
-        days = service.PLAN_DAYS[0]
-    scheds = service.schedules()
-    return JsonResponse({"schedules": scheds, "timeline": service.plan(days, scheds=scheds),
-                         "days": days, "job": service.job()})
+        days = reads.PLAN_DAYS[0]
+    if days not in reads.PLAN_DAYS:
+        days = reads.PLAN_DAYS[0]
+    scheds = reads.schedules()
+    return JsonResponse({"schedules": scheds, "timeline": reads.plan(days, scheds=scheds), "days": days})
+
+
+#: How long a command request waits for the lights before the page polls instead.
+COMMAND_WAIT = 8.0
+
+
+def result(res):
+    """A :class:`~bdh_sdk.appliances.CommandResult` and the words the page shows for it."""
+    text = ap.result_text(res.state, res.reason, done="Done", waiting="Waiting for the lights",
+                          unconfirmed="Check the lights")
+    return {**res.to_dict(), "final": res.final, "text": text.to_dict()}
 
 
 @require_POST
-@_guarded
-def schedule_save(request):
-    _admin_only(request)
-    s = service.check_save(_body(request))
-    return JsonResponse({"job": service.start_job("save", service.save_schedule, s)})
+def command(request):
+    """Send one hub command for one controller: ``{cid, control, value, request_id, correlation_id, bdh_ticket}``.
 
-
-@require_POST
-@_guarded
-def schedule_toggle(request):
-    _admin_only(request)
+    The page gets the ticket from ``bdh.ticket`` for exactly this key, control and
+    value; the hub checks who asked and what they may do, and the connector's
+    ``execute`` does the write. Answers the command's state after waiting up to
+    :data:`COMMAND_WAIT` seconds (``final`` false: poll ``api/command/<id>/``).
+    """
     b = _body(request)
-    enabled = bool(b.get("enabled"))
-    s = service.check_toggle(b.get("id"), enabled)
-    return JsonResponse({"job": service.start_job("toggle", service.toggle_schedule, s["id"], enabled)})
+    hub = reads.hub(str(b.get("cid") or ""))
+    if not hub["key"]:
+        return _error("These lights aren't connected to the hub yet", 409)
+    ticket = ap.ticket(request)
+    if not ticket:
+        return _error("Open this on the hub to change the lights", 403)
+    control = b.get("control")
+    if not isinstance(control, str) or not control:
+        return _error("control missing")
+    try:
+        res = ap.client.command(hub["key"], control, b.get("value"), ticket,
+                                request_id=b.get("request_id") or None,
+                                correlation_id=b.get("correlation_id") or None)
+        if res.command_id and not res.final:
+            res = ap.client.wait(res.command_id, timeout=COMMAND_WAIT)
+    except ValueError as exc:
+        return _error(exc)
+    except ap.HubError as exc:
+        log.info("Command unavailable (%s)", exc.code)
+        return _error("The hub couldn't take that right now", 503)
+    finally:
+        reads.poke()
+    return JsonResponse(result(res))
 
 
-@require_POST
-@_guarded
-def schedule_delete(request):
-    _admin_only(request)
-    s = service.check_toggle(_body(request).get("id"), False)
-    return JsonResponse({"job": service.start_job("delete", service.delete_schedule, s["id"])})
+@require_GET
+@never_cache
+def command_status(request, command_id):
+    try:
+        res = ap.client.status(command_id)
+    except ValueError:
+        return _error("Unknown request.", 404)
+    except ap.HubError as exc:
+        if exc.code == "not_found":
+            return _error("Unknown request.", 404)
+        log.info("Command status unavailable (%s)", exc.code)
+        return _error("The hub couldn't say.", 503)
+    return JsonResponse(result(res))
 
 
 @require_GET
@@ -231,7 +218,7 @@ def schedule_delete(request):
 def activity(request):
     """What was sent to the lights, newest first (admins only)."""
     _admin_only(request)
-    return JsonResponse({"activity": service.activity()})
+    return JsonResponse({"activity": reads.activity()})
 
 
 @require_POST
@@ -239,7 +226,7 @@ def activity(request):
 def design(request):
     b = _body(request)
     admin = is_admin(request)
-    out = service.save_design(b.get("pattern"), admin=admin, design_id=b.get("id", ""),
+    out = reads.save_design(b.get("pattern"), admin=admin, design_id=b.get("id", ""),
                               folder_id=b.get("folder", "") if admin else "",
                               name=b.get("name", ""))
     return JsonResponse(out)
@@ -248,41 +235,34 @@ def design(request):
 @require_POST
 @_guarded
 def design_delete(request):
-    return JsonResponse(service.delete_design(_body(request).get("id"), admin=is_admin(request)))
+    return JsonResponse(reads.delete_design(_body(request).get("id"), admin=is_admin(request)))
 
 
 @require_POST
 @_guarded
 def design_restore(request):
-    return JsonResponse(service.restore_design(_body(request).get("token", "")))
+    return JsonResponse(reads.restore_design(_body(request).get("token", "")))
 
 
 @require_POST
 @_guarded
 def fav(request):
     b = _body(request)
-    return JsonResponse(service.set_favorite(b.get("id"), b.get("fav"), admin=is_admin(request)))
-
-
-@require_POST
-@_guarded
-def live(request):
-    b = _body(request)
-    return JsonResponse(service.live(b.get("ids"), b.get("pattern"), start=bool(b.get("start"))))
+    return JsonResponse(reads.set_favorite(b.get("id"), b.get("fav"), admin=is_admin(request)))
 
 
 @require_POST
 @_guarded
 def folders(request):
     _admin_only(request)
-    return JsonResponse(service.new_folder(_body(request).get("name", "")))
+    return JsonResponse(reads.new_folder(_body(request).get("name", "")))
 
 
 @require_http_methods(["GET", "POST"])
 @_guarded
 def layout_view(request, cid):
     layout.check_cid(cid)
-    ctrl = next((c for c in service.controllers() if c["id"] == cid), None)
+    ctrl = next((c for c in reads.controllers() if c["id"] == cid), None)
     if ctrl is None:
         raise Http404
     if request.method == "GET":
@@ -297,7 +277,7 @@ def layout_view(request, cid):
 def photo_upload(request, cid):
     _admin_only(request)
     layout.check_cid(cid)
-    ctrl = next((c for c in service.controllers() if c["id"] == cid), None)
+    ctrl = next((c for c in reads.controllers() if c["id"] == cid), None)
     if ctrl is None:
         raise Http404
     if request.POST.get("remove"):

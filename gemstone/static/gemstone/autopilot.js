@@ -46,13 +46,12 @@
     render();
     chain = chain.then(async () => {
       try {
-        const r = await fetch(API, { method: 'POST', credentials: 'same-origin',
-          headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/json', 'Accept': 'application/json' },
-          body: JSON.stringify(body) });
-        let j = {};
-        try { j = await r.json(); } catch (e) { /* not JSON */ }
-        if (!r.ok) throw new Error(j.error || ('Something went wrong (' + r.status + ')'));
-        A = j.settings;
+        // A hub command to one connected controller; then read back what Gemstone saved.
+        if (!window.GemstoneCmd) throw new Error('Waiting to connect');
+        await window.GemstoneCmd.anchor('gemstone_autopilot', body);
+        const r = await fetch(API, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+        const j = r.ok ? await r.json() : {};
+        if (j.settings) A = j.settings;
         if (msg) toast(msg);
       } catch (e) {
         A = before;

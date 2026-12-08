@@ -228,9 +228,74 @@
     return [0.35 + 0.65 * b, 0.3 + 0.7 * b];
   }
 
+  // ------------------------------------------------------------ hub commands
+  // Changing the lights is a hub command per controller (seam S5): the page asks the hub
+  // shell for a ticket for exactly {key, control, value}, then posts it to its backend,
+  // which submits the command. ``deps`` = { ticket(req) -> Promise<{ticket}>,
+  // post(body) -> Promise<result>, id() -> string } so Node tests can drive it.
+
+  // The connected controller with the lowest id: account-wide changes (tonight's window,
+  // Autopilot, schedules) go to it alone, so one change is one command.
+  function anchor(ctrls) {
+    const ids = (ctrls || []).filter((c) => c.connected && c.key).map((c) => String(c.id)).sort();
+    return ids.length ? ids[0] : null;
+  }
+
+  // One command per controller in ``ids``, sharing a correlation id. ``value`` is a value
+  // or a function of the controller id. Resolves to
+  // [{ id, name, ok, state, reason, text, command_id, error, code }], one per controller,
+  // in order; never rejects.
+  async function command(deps, ctrls, ids, control, value, correlation) {
+    const byId = {};
+    (ctrls || []).forEach((c) => { byId[String(c.id)] = c; });
+    const corr = correlation || deps.id();
+    const out = [];
+    for (const cid of ids) {
+      const c = byId[String(cid)] || { id: cid, name: String(cid) };
+      const row = { id: String(cid), name: c.name || String(cid), ok: false };
+      out.push(row);
+      if (!c.connected || !c.key) {
+        row.code = 'not_connected'; row.error = 'Waiting to connect';
+        continue;
+      }
+      const v = typeof value === 'function' ? value(String(cid)) : value;
+      const requestId = deps.id();
+      try {
+        const t = await deps.ticket({ key: c.key, control, value: v, request_id: requestId });
+        const r = await deps.post({ cid: String(cid), control, value: v, request_id: requestId,
+          correlation_id: corr, bdh_ticket: t.ticket });
+        Object.assign(row, { state: r.state, reason: r.reason, command_id: r.command_id, final: r.final,
+          text: r.text || null });
+        row.ok = r.state === 'observed' || r.state === 'accepted' || r.state === 'dispatched' ||
+          // A newer change on the same control replaced it (a slider moved on): not an error.
+          (r.state === 'failed' && r.reason === 'superseded');
+        if (!row.ok) {
+          const t = r.text || {};
+          row.error = [t.words, t.detail].filter(Boolean).join('. ') || 'Not changed';
+        }
+      } catch (e) {
+        row.code = e && e.code ? e.code : 'error';
+        row.error = e && e.message ? e.message : 'Not sent';
+        if (row.code === 'no_shell') row.error = 'Open Gemstone on the hub screen to change the lights';
+      }
+    }
+    return { correlation: corr, results: out };
+  }
+
+  // What to tell the person after ``command``: { level: 'ok' | 'partial' | 'fail', text }.
+  // Partial results name what didn't change, so nobody assumes every light did.
+  function summarize(results) {
+    const ok = results.filter((r) => r.ok), bad = results.filter((r) => !r.ok);
+    if (!bad.length) return { level: 'ok', text: '' };
+    const first = bad[0].error || 'Not changed';
+    if (!ok.length) return { level: 'fail', text: first };
+    const names = bad.map((r) => r.name).join(' + ');
+    return { level: 'partial', text: names + " didn't change: " + first };
+  }
+
   const api = { fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
-    dimOf };
+    dimOf, anchor, command, summarize };
   root.GemstoneCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

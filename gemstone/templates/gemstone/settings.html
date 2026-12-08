@@ -1,13 +1,14 @@
 {% extends 'hub_settings/_layout.html' %}
 {% load static %}
 
+{% block hst_main_class %} hst-wide{% endblock %}
+
 {% block title %}Photos &amp; light paths · Settings{% endblock %}
 
 {% block extra_head %}
 {{ block.super }}
 <link rel="stylesheet" href="{% static 'gemstone/gemstone.css' %}">
-<style>.hst-main{max-width:none}
-.gs-back{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 18px 0 12px;margin-bottom:6px;border-radius:12px;background:rgba(255,255,255,.05);color:var(--acc2);text-decoration:none;font-size:15px;font-weight:600}
+<style>.gs-back{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 18px 0 12px;margin-bottom:6px;border-radius:12px;background:rgba(255,255,255,.05);color:var(--acc2);text-decoration:none;font-size:15px;font-weight:600}
 .gs-back:hover{background:rgba(91,164,230,.14)}</style>
 {% endblock %}
 

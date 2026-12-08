@@ -48,6 +48,38 @@
     }
     return j;
   }
+  // ------------------------------------------------------------ hub commands
+  // Everything that changes the lights is a hub command per controller (GemstoneCore.command):
+  // the hub checks who asked and what they may do; the app's connector does the write.
+  const Core = window.GemstoneCore;
+  function newId() {
+    const a = (window.crypto && crypto.getRandomValues) ? Array.from(crypto.getRandomValues(new Uint32Array(3))) : [Date.now(), Math.random() * 1e9, Math.random() * 1e9];
+    return 'gs' + a.map((n) => Math.floor(n).toString(36)).join('');
+  }
+  const cmdDeps = {
+    id: newId,
+    ticket: (req) => (window.bdh && window.bdh.ticket ? window.bdh.ticket(req)
+      : Promise.reject(Object.assign(new Error('Open Gemstone on the hub screen to change the lights'), { code: 'no_shell' }))),
+    post: (body) => api(url('command'), body),
+  };
+  // Send ``control`` = ``value`` to each controller in ``ids``. Throws when none changed; a toast
+  // names the ones that didn't when only some did. Resolves to { correlation, results }.
+  async function cmd(ids, control, value, correlation) {
+    const res = await Core.command(cmdDeps, S.controllers, ids, control, value, correlation);
+    const sum = Core.summarize(res.results);
+    if (sum.level === 'fail') throw new Error(sum.text);
+    if (sum.level === 'partial') toast(sum.text, true);
+    return res;
+  }
+  // Account-wide changes (Autopilot, schedules) go to one connected controller, as one
+  // command. The Plan tab and the Autopilot card send theirs through this.
+  async function cmdAnchor(control, value) {
+    const a = Core.anchor(S.controllers);
+    if (!a) throw new Error('Waiting to connect');
+    return (await cmd([a], control, value)).results[0];
+  }
+  window.GemstoneCmd = { anchor: cmdAnchor };
+  const connectedIds = (ids) => ids.filter((id) => { const c = (S.controllers || []).find((x) => x.id === id); return c && c.connected; });
   function fmtTime(d) {
     if (!(d instanceof Date)) d = new Date(d);
     let hh = d.getHours(); const mm = d.getMinutes();
@@ -429,7 +461,7 @@
     }
     await optimistic(list,
       () => list.forEach((c) => { c.state = { on: true, pattern: preview || (c.state && c.state.pattern) }; }),
-      () => api(url('play'), { ids, pattern: ref }));
+      () => cmd(ids, 'gemstone_play', ref.id ? { pattern: ref.id } : { color: ref.color, name: ref.name || '' }));
   }
 
   // ------------------------------------------------------------ lights switch (off = preview on the picture only)
@@ -452,7 +484,7 @@
     } else {
       toast([on ? 'Turning on ' : 'Turning off ', { b: namesOf(list) }]);
       await optimistic(list, () => list.forEach((c) => { c.state = Object.assign({}, c.state, { on }); }),
-        () => api(url('power'), { ids, on }));
+        () => cmd(ids, 'power', !!on));
     }
   }
   function renderLights() {
@@ -674,6 +706,15 @@
       msg.append(h('b', '', 'No controllers found. '), document.createTextNode('Add your lights in the Gemstone app first.'));
     }
     msg.hidden = !msg.textContent;
+    // Lights the hub hasn't connected yet show what they're doing but can't be changed.
+    const wait = $('gs-wait'), idle = selCtrls().filter((c) => !c.connected);
+    if (wait) {
+      wait.hidden = SETUP || !S.configured || !idle.length;
+      $('gs-wait-text').textContent = !idle.length ? ''
+        : S.admin ? namesOf(idle) + (idle.length === 1 ? ' isn\u2019t' : ' aren\u2019t') + ' connected yet. Connect in Settings \u2192 Connectors to change ' + (idle.length === 1 ? 'it' : 'them') + ' here.'
+          : namesOf(idle) + ' can\u2019t be changed right now.';
+    }
+    root.classList.toggle('gs-waiting', !!idle.length && idle.length === selCtrls().length);
   }
 
   function renderView() {
@@ -903,8 +944,16 @@
     renderView(); redrawSched();
     pending++;
     try {
-      const r = await api(url('schedule'), body);
-      S.schedule = r.schedule;
+      if ('dark' in body) {
+        await cmd(connectedIds(ctrls().map((c) => c.id)), 'gemstone_dark_tonight', !!body.dark);
+      } else {
+        const a = Core.anchor(S.controllers);
+        if (!a) throw new Error('Waiting to connect');
+        const v = {};
+        if ('on_offset' in body) v.on_offset = body.on_offset;
+        if ('off_time' in body) v.off_time = body.off_time;
+        await cmd([a], 'gemstone_tonight', v);
+      }
     } catch (e) {
       S.schedule = prev;
       before.forEach(([c, st]) => { c.state = st; });
@@ -1289,7 +1338,8 @@
         brightTimer = null; brightLive = false;
         pending++;
         try {
-          await api(url('brightness'), { ids: sel, brightness: pct });
+          const lit = list.filter((c) => c.state && c.state.on).map((c) => c.id);
+          if (lit.length) await cmd(lit, 'brightness_pct', pct);
         } catch (e) {
           old.forEach(([c, b]) => { if (b != null && c.state && c.state.pattern) c.state.pattern.brightness = b; });
           fail(e);
@@ -1394,7 +1444,7 @@
     list.forEach((c) => { c.state = { on: true, pattern: Object.assign({ name: C.design.name }, pat) }; });
     pending++;
     T.at = Date.now();
-    try { await api(url('live'), { ids, pattern: spec() }); } catch (e) { fail(e); }
+    try { await cmd(ids, 'gemstone_preview', { spec: spec() }); } catch (e) { fail(e); }
     finally {
       pending--;
       if (T) T.at = Date.now();
@@ -1427,8 +1477,9 @@
     renderView();
     pending++;
     try {
-      const r = await api(url('live'), { ids, pattern: spec(), start: true });
-      if (T) T.undo = (r && r.undo) || null;
+      // The start keeps what each controller was doing; Back undoes it by this correlation id.
+      const r = await cmd(ids, 'gemstone_preview', { spec: spec(), start: true });
+      if (T) T.undo = r.correlation;
     } catch (e) {
       const t = T; T = null;
       if (t) { clearTimeout(t.timer); t.before.forEach(([c, st]) => { c.state = st; }); }
@@ -1458,8 +1509,8 @@
       renderView();
       pending++;
       try {
-        if (t.undo) await api(url('undo'), { token: t.undo });
-        else if (!t.prevOn && list.length) await api(url('power'), { ids: t.ids, on: false });
+        if (t.undo) await cmd(t.ids, 'gemstone_undo', { of: t.undo });
+        else if (!t.prevOn && list.length) await cmd(t.ids, 'power', false);
       } catch (e) { fail(e); }
       finally { pending--; if (!pending) refreshSoon(2000); }
     } else renderView();

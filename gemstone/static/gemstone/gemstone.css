@@ -22,6 +22,12 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .pg{flex:1;min-width:0;padding:28px 40px;display:flex;flex-direction:column;gap:24px}
 .gs-msg{position:absolute;left:40px;right:40px;top:28px;z-index:4;background:var(--s1);border-radius:22px;padding:28px 34px;font-size:24px;color:var(--t2);box-shadow:0 10px 40px #000a}
 .gs-msg b{color:var(--t)}
+/* Lights not connected to the hub yet: an amber note; the controls that would change them are off. */
+.gs-wait{display:flex;align-items:center;gap:12px;margin:0 0 14px;padding:14px 20px;border-radius:16px;background:#3a2a0a;color:#ffd27a;font-size:18px;flex:none}
+.gs-wait[hidden]{display:none}
+.gs-wait i{color:#f5a524}
+.gs-wait span{min-width:0;overflow-wrap:anywhere}
+.gs.gs-waiting [data-lights],.gs.gs-waiting .sl,.gs.gs-waiting .t-sched,.gs.gs-waiting .cards .g-card{pointer-events:none;opacity:.45}
 
 /* header, chips */
 .gs .hdr{display:flex;align-items:center;gap:20px;flex:none}

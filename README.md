@@ -57,7 +57,7 @@ The hub's voice assistant can use two tools, for both roles (guest and admin):
 | Tool | |
 |---|---|
 | `lights_status` | Read-only: each controller on/off, its pattern and brightness, a guest "off at" time, and tonight's schedule or Autopilot. |
-| `set_lights` | Turn lights on or off, play a pattern (`pattern`), a solid colour (`color`), or set brightness (`brightness` 0–100, or `brightness_change` up/down by `by`, default 20). |
+| `set_lights` | Turn lights on or off, play a pattern (`pattern`), a solid colour (`color`), or set brightness (`brightness` 0–100, or `brightness_change` up/down by `by`, default 20). **In 0.3.0 it only answers "use the Gemstone tile"**: changing the lights is a hub command now, and voice can't send one until the hub issues tool tickets. |
 
 `zone` names the lights loosely: left out, "outside", "all" or "gemstone" means every controller;
 "house" (or "roof", "lodge") means the largest controller, which is called "House" when its name
@@ -89,3 +89,27 @@ Autopilot controller that is still on, once a night, unless "keep on until" is h
 Every command the app sends (play, live, power, brightness, autopilot changes and its own
 off-time enforcement) is kept in a log of the last 300, with who sent it (admin, guest or the
 app itself). Admins can read it at `api/activity/`.
+
+## Hub connector (0.3.0)
+
+From 0.3.0 Gemstone is also a **connector** for the hub's `lights/1` contract (with the
+`gemstone` extension). Each controller is an appliance the app finds by itself; an admin
+connects it once in **Settings → Connectors → Found by apps**. Until then:
+
+- the app keeps showing the controller, but its controls are dimmed and an amber note on
+  Tonight says which lights aren't connected (admins: "Connect in Settings → Connectors";
+  guests: "… can't be changed right now");
+- Autopilot and the guest off-time rules leave the light alone (the rule is kept).
+
+Every change to a light (power, pattern, brightness, Autopilot, undo, the guest off time and
+Autopilot's off-time enforcement) is a **hub command**: the page asks the hub for a ticket,
+the hub checks the role, caps and the connection, and then calls the app's `execute`. The
+app re-reads its Gemstone credentials at that moment and refuses if they changed or can't be
+read. The hub, not the app, decides who wins when two commands race ("superseded").
+
+Commands that name the whole account (Autopilot, account-wide patterns) go to the lowest
+connected controller (the "anchor"). Pattern library edits (create, rename, delete,
+favourites) are still direct writes to the Gemstone cloud.
+
+Readings go the other way: the app pushes each connected controller's state to the hub,
+and reports a controller again as soon as it reconnects.

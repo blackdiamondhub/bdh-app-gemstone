@@ -1,4 +1,4 @@
-"""Bridge from Django's sync world to pygemstone's async client.
+"""Bridge from the connector's sync world to pygemstone's async client.
 
 One asyncio loop runs on a daemon thread and owns one logged-in
 ``GemstoneClient``. Writes go out one at a time with a gap between them,
@@ -8,6 +8,7 @@ previous one. Reads are cached for a short while.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import threading
 import time
@@ -45,6 +46,17 @@ def credentials() -> tuple[str, str]:
 def configured() -> bool:
     email, password = credentials()
     return bool(email and password)
+
+
+def account_hash(current=None) -> str:
+    """A short opaque id for the signed-in account (its email), never the email itself.
+
+    It is part of every controller's ``local_id``, so lights seen through another
+    account are different, unconnected appliances, and ``execute`` refuses a
+    command when the account changed under a connected one.
+    """
+    email = (credentials() if current is None else current)[0]
+    return hashlib.sha256(str(email or "").strip().lower().encode()).hexdigest()[:16]
 
 
 async def _default_factory(email: str, password: str):
@@ -113,7 +125,7 @@ class _Bridge:
         try:
             if hasattr(client, "__aexit__"):
                 await client.__aexit__(None, None, None)
-        except Exception:  # noqa: BLE001 - closing is best effort
+        except Exception:
             pass
         if session is not None:
             await session.close()
@@ -124,7 +136,7 @@ class _Bridge:
             return await fn(client)
         except NotConfigured:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if _is_value_error(exc):
                 raise
             logger.warning("Gemstone call failed (%s); logging in again and retrying once", exc)
@@ -140,14 +152,14 @@ class _Bridge:
             return self.submit(self._call(fn, creds))
         except (NotConfigured, CloudError):
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise CloudError(str(exc) or exc.__class__.__name__) from exc
 
     def reset(self):
         if self._loop is not None and self._loop.is_running():
             try:
                 self.submit(self._close())
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         self._client = None
         self._creds = None
@@ -192,13 +204,21 @@ def peek(key: str, ttl: float) -> Any:
     return None
 
 
-def write(fn: Callable[[Any], Awaitable[Any]], *, invalidate: tuple[str, ...] = ()) -> Any:
-    """Run ``fn(client)`` as the only write in flight, ``WRITE_GAP`` after the last one."""
+def write(fn: Callable[[Any], Awaitable[Any]], *, invalidate: tuple[str, ...] = (),
+          before: Callable[[], None] | None = None) -> Any:
+    """Run ``fn(client)`` as the only write in flight, ``WRITE_GAP`` after the last one.
+
+    ``before`` runs right before the write, after the gap (the hub's write
+    permit, ``send.write``); if it raises, nothing is sent and the write
+    clock doesn't move.
+    """
     global _last_write
     with _write_lock:
         wait = _last_write + WRITE_GAP - time.monotonic()
         if wait > 0:
             time.sleep(wait)
+        if before is not None:
+            before()
         try:
             return _bridge.call(fn)
         finally:
