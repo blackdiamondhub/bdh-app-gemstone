@@ -39,6 +39,14 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .dev.m .chip-c.on{background:#22344c;color:#fff;box-shadow:inset 0 0 0 2px var(--blue)}
 .gs .dev.m .chip-c.on .ck{background:var(--blue);border-color:var(--blue);color:#fff}
 .gs .dev .chip-c.off{opacity:.55}
+/* A light the hub hasn't connected: dimmed, never ticked, can't be selected. */
+.gs .dev .chip-c.idle{opacity:.5;background:none;box-shadow:none;color:var(--t2)}
+.gs .dev.m .chip-c.idle .ck{background:none;border-color:var(--t3);color:transparent}
+.gs .inset.idle .pic{opacity:.5}
+.gs-wait.flash{animation:gs-flash .9s ease-out}
+@keyframes gs-flash{0%{box-shadow:inset 0 0 0 3px #f5a524}100%{box-shadow:inset 0 0 0 3px transparent}}
+.gs .pl-pick.idle,.gs .ap-check.idle{opacity:.5;cursor:default}
+.gs .pl-idle,.gs .ap-idle{margin-left:10px;font-size:.85em;color:var(--t2)}
 .gs .th{width:52px;height:36px;border-radius:8px;background:#222a36 center/cover;flex:none;position:relative;overflow:hidden}
 .gs .th svg{position:absolute;top:0;left:0;width:100%;height:100%}
 .gs .gs-float{position:absolute;right:28px;top:24px;background:rgba(21,24,29,.85);z-index:2}
@@ -315,6 +323,11 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs-set .hdr{min-height:0}
 .gs-set .dev .chip-c{padding:10px 18px;font-size:17px}
 .gs-set .s-acct{font-size:16px}
+/* Settings content (back link, heading and editor) is capped and centred on wide screens. */
+.gs-setwrap{max-width:1200px;margin-left:auto;margin-right:auto}
+.gs-set .s-idle{display:flex;flex-direction:column;gap:6px;color:#ffd27a;font-size:16px}
+.gs-set .s-idle[hidden]{display:none}
+.gs-set .s-idle i{color:#f5a524}
 .gs-set .s-body{gap:22px;align-items:flex-start}
 .gs-set .ed{flex:1 1 0;width:auto;height:clamp(300px,34vw,640px);border-radius:22px}
 .gs-set .tip{font-size:16px;padding:10px 16px;left:16px;top:16px;max-width:min(560px,70%)}

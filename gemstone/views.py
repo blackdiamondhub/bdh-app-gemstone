@@ -134,7 +134,11 @@ def ours(request):
 @_guarded
 def autopilot_api(request):
     _admin_only(request)
-    return JsonResponse(reads.autopilot())
+    data = reads.autopilot()
+    # Autopilot's light picks say which lights the hub hasn't connected (they can't be changed).
+    data["controllers"] = [dict(c, connected=reads.hub(c["id"])["status"] == "connected")
+                           for c in data.get("controllers") or []]
+    return JsonResponse(data)
 
 
 @require_GET

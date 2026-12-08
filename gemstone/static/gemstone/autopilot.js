@@ -125,6 +125,16 @@
     if (!list.length) box.appendChild(h('div', 'g-schs', 'No controllers on this account.'));
     list.forEach((c) => {
       const on = A.device_ids.includes(c.id);
+      if (c.connected === false) {
+        // Dimmed and can't be changed until the hub connects it.
+        const b = h('button', 'ap-check idle' + (on ? ' on' : ''));
+        b.disabled = true;
+        b.appendChild(h('span', 'ap-box2', on ? '✓' : ''));
+        b.appendChild(h('span', '', c.name));
+        b.appendChild(h('small', 'ap-idle', 'Not connected'));
+        box.appendChild(b);
+        return;
+      }
       const b = h('button', 'ap-check' + (on ? ' on' : ''));
       b.appendChild(h('span', 'ap-box2', on ? '✓' : ''));
       b.appendChild(h('span', '', c.name));

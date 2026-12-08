@@ -241,10 +241,68 @@
     return ids.length ? ids[0] : null;
   }
 
+  // "House", "House and Hot Tub", "Deck, House and Hot Tub": names in sentences use "and".
+  function andList(names) {
+    const n = (names || []).filter((x) => x != null && x !== '').map(String);
+    if (n.length < 2) return n.join('');
+    return n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1];
+  }
+
+  // The note at the top when some lights aren't connected to the hub (admins: where to fix it;
+  // guests: only that they can't be changed, never the hub).
+  function waitNote(names, admin) {
+    if (!names || !names.length) return '';
+    const one = names.length === 1, list = andList(names);
+    if (!admin) return list + ' can\u2019t be changed right now.';
+    return list + (one ? ' isn\u2019t' : ' aren\u2019t') + ' connected to the hub yet. Connect ' +
+      (one ? 'it' : 'them') + ' in Settings \u2192 Connectors.';
+  }
+
+  // What a light's small card says, and its status dot ('on' | 'off' | null). A light the hub
+  // hasn't connected never says On or Off (or what it plays): it can't be changed from here.
+  function lightLabel(c, admin) {
+    if (!c || !c.connected) return { text: admin ? 'Not connected' : 'Not available', dot: null };
+    const st = c.state || {};
+    if (!st.on) return { text: 'Off', dot: 'off' };
+    return { text: (st.pattern && st.pattern.name) || 'On', dot: 'on' };
+  }
+
+  // A controller chip's classes: one that isn't connected is dimmed and never ticked.
+  function chipClass(c, selected) {
+    if (!c || !c.connected) return 'chip-c idle';
+    return 'chip-c' + (selected ? ' on' : '') + (c.online ? '' : ' off');
+  }
+
+  // Settings: one line for each light that isn't connected to the hub.
+  const setupIdleLine = (name) => name + ': not connected to the hub yet. Settings \u2192 Connectors.';
+
+  // How long the page keeps a change pending while it asks the hub for the final answer: a
+  // schedule edit can take tens of seconds. Then it says "not confirmed" (it may have changed).
+  const POLL_MS = [1000, 1000, 2000, 2000, 3000, 3000, 5000, 5000, 5000, 5000, 10000, 10000, 10000, 10000, 10000];
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const FINAL = ['observed', 'timed_out', 'refused', 'failed'];
+
+  async function settle(deps, r) {
+    if (!r || r.final || FINAL.includes(r.state) || !r.command_id || !deps.status) return r;
+    const wait = deps.sleep || sleep;
+    for (const ms of (deps.pollMs || POLL_MS)) {
+      await wait(ms);
+      try {
+        const s = await deps.status(r.command_id);
+        if (s && s.state) r = Object.assign({}, r, s);
+      } catch (e) { /* keep asking until the time is up */ }
+      if (r.final || FINAL.includes(r.state)) return r;
+    }
+    // Still not final: it may or may not have changed.
+    return Object.assign({}, r, { state: 'timed_out', final: true, pending: true,
+      text: { words: 'Not confirmed', detail: 'Check the lights', level: 'warn' } });
+  }
+
   // One command per controller in ``ids``, sharing a correlation id. ``value`` is a value
-  // or a function of the controller id. Resolves to
-  // [{ id, name, ok, state, reason, text, command_id, error, code }], one per controller,
-  // in order; never rejects.
+  // or a function of the controller id. Each stays pending until the hub's answer is final
+  // (``deps.status`` is polled). Resolves to
+  // [{ id, name, ok, unconfirmed, state, reason, text, command_id, error, code }], one per
+  // controller, in order; never rejects.
   async function command(deps, ctrls, ids, control, value, correlation) {
     const byId = {};
     (ctrls || []).forEach((c) => { byId[String(c.id)] = c; });
@@ -262,40 +320,51 @@
       const requestId = deps.id();
       try {
         const t = await deps.ticket({ key: c.key, control, value: v, request_id: requestId });
-        const r = await deps.post({ cid: String(cid), control, value: v, request_id: requestId,
-          correlation_id: corr, bdh_ticket: t.ticket });
+        const r = await settle(deps, await deps.post({ cid: String(cid), control, value: v, request_id: requestId,
+          correlation_id: corr, bdh_ticket: t.ticket }));
         Object.assign(row, { state: r.state, reason: r.reason, command_id: r.command_id, final: r.final,
           text: r.text || null });
-        row.ok = r.state === 'observed' || r.state === 'accepted' || r.state === 'dispatched' ||
+        row.ok = r.state === 'observed' ||
           // A newer change on the same control replaced it (a slider moved on): not an error.
           (r.state === 'failed' && r.reason === 'superseded');
-        if (!row.ok) {
+        // Sent, but the lights didn't show it in time: maybe changed, maybe not.
+        row.unconfirmed = r.state === 'timed_out';
+        if (row.unconfirmed) {
+          const t = r.text || {};
+          row.error = [t.words || 'Not confirmed', t.detail || 'Check the lights'].join('. ');
+        } else if (!row.ok) {
           const t = r.text || {};
           row.error = [t.words, t.detail].filter(Boolean).join('. ') || 'Not changed';
         }
       } catch (e) {
         row.code = e && e.code ? e.code : 'error';
         row.error = e && e.message ? e.message : 'Not sent';
-        if (row.code === 'no_shell') row.error = 'Open Gemstone on the hub screen to change the lights';
       }
     }
     return { correlation: corr, results: out };
   }
 
-  // What to tell the person after ``command``: { level: 'ok' | 'partial' | 'fail', text }.
-  // Partial results name what didn't change, so nobody assumes every light did.
+  // What to tell the person after ``command``:
+  // { level: 'ok' | 'partial' | 'unconfirmed' | 'fail', text }.
+  // Partial results name what didn't change, so nobody assumes every light did. "Not confirmed"
+  // (sent, the lights didn't show it) is its own outcome, never "didn't change".
   function summarize(results) {
-    const ok = results.filter((r) => r.ok), bad = results.filter((r) => !r.ok);
-    if (!bad.length) return { level: 'ok', text: '' };
-    const first = bad[0].error || 'Not changed';
-    if (!ok.length) return { level: 'fail', text: first };
-    const names = bad.map((r) => r.name).join(' + ');
-    return { level: 'partial', text: names + " didn't change: " + first };
+    const ok = results.filter((r) => r.ok), unk = results.filter((r) => !r.ok && r.unconfirmed);
+    const bad = results.filter((r) => !r.ok && !r.unconfirmed);
+    if (!bad.length && !unk.length) return { level: 'ok', text: '' };
+    if (bad.length) {
+      const first = bad[0].error || 'Not changed';
+      if (!ok.length && !unk.length) return { level: 'fail', text: first };
+      return { level: 'partial', text: andList(bad.map((r) => r.name)) + " didn't change: " + first };
+    }
+    const first = unk[0].error || 'Not confirmed. Check the lights';
+    if (!ok.length) return { level: 'unconfirmed', text: first + '.' };
+    return { level: 'unconfirmed', text: andList(unk.map((r) => r.name)) + ': ' + first.replace(/^Not/, 'not') + '.' };
   }
 
   const api = { fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
-    dimOf, anchor, command, summarize };
+    dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -7,6 +7,7 @@ test (``ExecuteHarness`` is strict).
 """
 
 import ast
+import datetime as dt
 import pathlib
 from unittest.mock import patch
 
@@ -212,7 +213,243 @@ class ExecuteTests(ConnectorCase):
         self.assertEqual(self.hub.writes_permitted(cid), 1)
 
 
+class ReconnectTests(ConnectorCase):
+    def reports(self, key):
+        return [r for r in self.hub.reports if r["op"] == "report" and r.get("key") == key]
+
+    def test_every_pass_reports_every_connected_controller_even_unchanged(self):
+        """A remove and reconnect under the same key between two passes can't be seen by the
+        connector, so nothing is deduplicated: the next pass reports it whatever its values."""
+        keys = self.connect("house")
+        n = len(self.reports(keys["house"]))
+        for i in range(1, 4):
+            worker.sync_once()
+            self.assertEqual(len(self.reports(keys["house"])), n + i)
+
+    def test_same_key_reconnect_with_unchanged_values_is_reported_on_the_next_pass(self):
+        keys = self.connect("house")
+        self.hub.appliances[keys["house"]]["values"] = {}  # the hub forgot it (removed and connected again)
+        worker.sync_once()
+        self.assertIs(self.hub.appliances[keys["house"]]["values"]["on"], True)
+
+
+class AccountPinTests(ConnectorCase):
+    """A command uses the account it was checked against, from the check to the write."""
+
+    def setUp(self):
+        super().setUp()
+        self.keys = self.connect("house", "tub")
+        self.fake.writes.clear()
+
+    def queue(self, key, control, value):
+        self.hub.auto_dispatch = False
+        t = self.hub.ticket(key, control, value, principal="admin")
+        res = self.hub._op_command({"key": key, "control": control, "value": value, "ticket": t})
+        self.assertTrue(res.get("command_id"), res)
+        return res["command_id"]
+
+    def test_settings_changed_while_a_command_is_queued(self):
+        cid = self.queue(self.keys["house"], "power", False)
+        self.broker.settings[("gemstone", "gemstone_email")] = "someone-else@example.com"
+        self.hub.dispatch(cid)
+        out = self.hub.status(cid)
+        self.assertEqual((out.state, out.reason), ("refused", "connector_changed"))
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.vendor.writes, [])
+        self.assertNotIn("someone-else@example.com", self.logins)
+
+    def test_a_new_password_for_the_same_account_is_not_a_new_account(self):
+        cid = self.queue(self.keys["house"], "power", False)
+        self.broker.secrets[("gemstone", "gemstone_password")] = "new-pw"
+        self.hub.dispatch(cid)
+        self.assertIn(self.hub.status(cid).state, ("dispatched", "observed"))
+        self.assertEqual(self.logins, ["me@example.com"] * len(self.logins))
+
+    def test_settings_changed_during_the_reads_before_the_write(self):
+        cloud.forget()
+        real = self.fake.devices
+
+        async def devices(homegroup_id=None):
+            self.broker.settings[("gemstone", "gemstone_email")] = "someone-else@example.com"
+            return await real(homegroup_id)
+
+        self.fake.devices = devices
+        self.assertEqual(self.send(self.keys["house"], "power", False), ("refused", "connector_changed"))
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.vendor.writes, [])
+        self.assertNotIn("someone-else@example.com", self.logins)  # never logged in as the new account
+
+    def test_reads_are_cached_per_account(self):
+        calls = []
+
+        async def fn(client):
+            calls.append(1)
+            return len(calls)
+
+        self.assertEqual(cloud.read("probe", 60, fn), 1)
+        self.assertEqual(cloud.read("probe", 60, fn), 1)
+        other = ("someone-else@example.com", "pw")
+        for scope in (lambda: cloud.pinned(other),  # a command pinned to another account
+                      lambda: patch.object(cloud, "saved_credentials", lambda: other)):  # the worker, after a change
+            with self.subTest(scope=scope), scope():
+                self.assertIsNone(cloud.peek("probe", 60))
+        with cloud.pinned(other):
+            self.assertEqual(cloud.read("probe", 60, fn), 2)
+        self.assertEqual(cloud.peek("probe", 60), 1)
+
+    def test_rules_armed_for_another_account_are_ignored(self):
+        apply.set_dark(True, self.local(19), allowed={"house"})
+        apply.set_until(["tub"], "20:00", admin=True, now=self.local(19))
+        self.fake.states["tub"]["onState"] = True
+        cloud.forget("state:")
+        self.assertIsNotNone(core.until())
+        self.assertIsNotNone(core.dark())
+        self.fake.writes.clear()
+        with patch.object(cloud, "saved_credentials", lambda: ("someone-else@example.com", "pw")):
+            self.assertEqual(core.until_rules(), {})
+            self.assertIsNone(core.until())
+            self.assertIsNone(core.dark())
+            self.assertEqual(apply.enforce_until(self.local(20, 1)), [])
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(core.until_rules()["tub"]["at"], self.local(20).isoformat())  # still armed for its own
+
+
+class OneWritePerPermitTests(ConnectorCase):
+    def setUp(self):
+        super().setUp()
+        self.keys = self.connect("house", "tub")
+        self.fake.writes.clear()
+
+    def test_a_slow_login_past_the_send_by_time_sends_nothing(self):
+        cloud.reset()  # the command has to log in again
+        hub, deadline = self.hub, self.hub.deadline_s
+        real = cloud.client_factory
+
+        async def slow(email, password):
+            hub.advance(deadline + 5)
+            return await real(email, password)
+
+        patch.object(cloud, "client_factory", slow).start()
+        state, reason = self.send(self.keys["tub"], "power", True)
+        self.assertEqual(state, "refused", reason)
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.vendor.writes, [])
+
+    def test_a_lost_reply_is_one_vendor_call_and_never_resent(self):
+        calls = []
+
+        async def set_on_state(cid, on):
+            calls.append((cid, on))
+            raise ConnectionResetError("reply lost")
+
+        self.fake.set_on_state = set_on_state
+        state, _ = self.send(self.keys["tub"], "power", True)
+        self.assertEqual(calls, [("tub", True)])
+        self.assertEqual(len(self.vendor.writes), 1)
+        self.assertNotIn(state, ("observed", "refused"))  # it may have been sent: not "Nothing was sent"
+        self.assertEqual(self.vendor.violations, [])
+
+    def test_a_second_write_under_a_one_write_permit_is_not_sent(self):
+        async def on(client):
+            await client.set_on_state("tub", True)
+
+        with send.permitted(lambda: None):
+            send.write(on)
+            with self.assertRaises(send.TooManyWrites):
+                send.write(on)
+        self.assertEqual(len(self.fake.ops("on")), 1)
+
+    def test_a_later_write_of_a_schedule_edit_past_send_by_is_not_sent(self):
+        async def on(client):
+            await client.set_on_state("tub", True)
+
+        send_by = ap._clock() + 60
+        with send.permitted(lambda: None, send_by=send_by, writes=None):
+            send.write(on)
+            send.write(on)  # before send_by: fine
+            with patch.object(ap, "_clock", lambda: send_by + 1), self.assertRaises(send.SendByPassed):
+                send.write(on)
+        self.assertEqual(len(self.fake.ops("on")), 2)
+
+    def test_only_a_schedule_edit_gets_more_than_one_write(self):
+        src = pathlib.Path(write.__file__).read_text(encoding="utf-8")
+        self.assertIn('writes = None if cmd.control == "gemstone_timer_edit" else 1', src)
+        self.assertEqual(src.count("send.permitted("), 1)
+
+
+class GuestCapTests(ConnectorCase):
+    """Every path a guest turns lights on by arms each controller's guest off-time (22:00 here)."""
+
+    def paths(self, spec):
+        return {
+            "power on": lambda: apply.power(["house", "tub"], True, admin=False, now=self.local(19)),
+            "play": lambda: apply.play(["house", "tub"], {"id": "p-ours"}, admin=False, now=self.local(19)),
+            "preview start": lambda: apply.live(["house", "tub"], spec, admin=False, start=True, now=self.local(19)),
+            "preview": lambda: apply.live(["house", "tub"], spec, admin=False, now=self.local(19)),
+        }
+
+    def at(self, cid):
+        rule = core.until_rules().get(cid)
+        return rule and dt.datetime.fromisoformat(rule["at"])
+
+    def test_each_controller_keeps_an_earlier_time_and_a_later_one_is_capped(self):
+        spec = {"colors": ["#ff0000"], "animation": "chase", "name": "Mine"}
+        for name, go in self.paths(spec).items():
+            for case in ("none", "mixed"):
+                with self.subTest(path=name, rules=case):
+                    apply._drop_until(["house", "tub"])
+                    if case == "mixed":
+                        apply.set_until(["house"], "21:00", admin=True, now=self.local(19))
+                        apply.set_until(["tub"], "23:30", admin=True, now=self.local(19))
+                    go()
+                    self.assertEqual(self.at("house"), self.local(21 if case == "mixed" else 22))
+                    self.assertEqual(self.at("tub"), self.local(22))
+                    stored = app_state("gemstone").get("until")
+                    self.assertEqual(stored["account"], self.account)  # persisted, per controller
+                    self.assertEqual(sorted(stored["lights"]), ["house", "tub"])
+
+    def test_undo_back_to_on_is_capped_and_back_to_off_is_not(self):
+        out = apply.live(["house", "tub"], {"colors": ["#ff0000"], "animation": "chase"}, admin=True,
+                         start=True, now=self.local(19))
+        apply.set_until(["house", "tub"], "23:30", admin=True, now=self.local(19))
+        apply.undo(out["undo"], admin=False, now=self.local(19))
+        self.assertTrue(self.fake.states["house"]["onState"])
+        self.assertEqual(self.at("house"), self.local(22))  # was on: back on, held to the guest time
+        self.assertFalse(self.fake.states["tub"]["onState"])
+        self.assertEqual(self.at("tub"), self.local(23, 30))  # was off: nothing turned on
+
+    def test_admins_arm_nothing(self):
+        spec = {"colors": ["#ff0000"], "animation": "chase"}
+        apply.power(["house", "tub"], True, admin=True, now=self.local(19))
+        apply.play(["house"], {"id": "p-ours"}, admin=True, now=self.local(19))
+        apply.live(["house"], spec, admin=True, start=True, now=self.local(19))
+        self.assertEqual(core.until_rules(), {})
+
+    def test_through_execute_a_guest_play_is_capped(self):
+        keys = self.connect("house", "tub")
+        self.hub.share(keys["tub"])
+        state, reason = self.send(keys["tub"], "gemstone_play", {"pattern": "p-ours"}, principal="guest")
+        self.assertIn(state, ("dispatched", "observed"), reason)
+        self.assertTrue(core.until_rules()["tub"]["guest"])
+        self.assertNotIn("house", core.until_rules())
+
+
 class PartlyConnectedTests(ConnectorCase):
+    def test_editing_a_partly_connected_schedule_down_to_its_connected_light_is_refused(self):
+        """Old ∪ new lights must all be connected: dropping the Hot Tub would delete its timer."""
+        house = self.connect("house")["house"]
+        self.fake.seed_wife()
+        sched = core.schedules()[0]
+        self.fake.writes.clear()
+        value = {"op": "save", "schedule": {"id": sched["id"], "name": "House only", "lights": ["house"],
+                                            "design": "p-ours", "repeat": "daily", "days": [], "on": "sunset",
+                                            "on_offset": 0, "off": "22:00"}}
+        self.assertEqual(self.send(house, "gemstone_timer_edit", value), ("refused", "not_bound"))
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.vendor.writes, [])
+
+
+class NotBoundTests(ConnectorCase):
     def test_an_edit_naming_a_light_that_isnt_connected_is_not_bound(self):
         house = self.connect("house")["house"]
         self.fake.seed_wife()

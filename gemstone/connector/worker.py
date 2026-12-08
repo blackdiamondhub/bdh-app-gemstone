@@ -35,8 +35,6 @@ log = logging.getLogger(__name__)
 APP_ID = "gemstone"
 TYPE = "lights/1"
 TICK = 30
-#: Report every controller at least this often, even when nothing changed.
-REPORT_EVERY = dt.timedelta(minutes=5)
 CLEANUP_EVERY = dt.timedelta(days=1)
 #: After a failed cleanup, try again this much later.
 CLEANUP_RETRY = dt.timedelta(hours=1)
@@ -46,27 +44,28 @@ drop_legacy_rules = core.drop_legacy_rules
 
 OFFLINE = ap.Signal("offline", "offline", ap.CHECK, True, "Gemstone: the controller is offline")
 
-# What this process last told the hub, so signals are sent on change only.
+# Which signals this process last raised, so signals are sent on change only. Readings are not
+# deduplicated: every pass reports every connected controller, so a controller removed and connected
+# again under the same key between two passes (which ``register`` can't tell apart) has its reading
+# at once. The hub's history keeps unchanged values only as heartbeats.
 _said: dict = {}
-_last_values: dict = {}
 
 
 def reset():
     """Forget what this process told the hub (tests; a new account)."""
     _said.clear()
-    _last_values.clear()
 
 
 def _forget_unconnected(keys):
-    """A light that isn't connected now gets a full report and fresh signals when it is again."""
-    for key in [k for k in _last_values if k not in keys]:
-        del _last_values[key]
+    """A light that isn't connected now gets fresh signals when it is again."""
     for sk in [k for k in _said if k[0] not in keys]:
         del _said[sk]
 
 
 def _say(key, sig, active):
-    if _said.get((key, sig.code)) is active:
+    # An active signal is said every pass (like readings, so a same-key reconnect has it at once);
+    # a clear only when it changes.
+    if not active and _said.get((key, sig.code)) is active:
         return
     s = sig if active else ap.Signal(sig.code, sig.family, sig.severity, False, "")
     if ap.signal(key, s):
@@ -89,16 +88,9 @@ def values(cid, online=True):
     return out
 
 
-def report(key, cid, online=True, *, cause=None, force=False, now=None):
-    now = now or dt.datetime.now(dt.timezone.utc)
+def report(key, cid, online=True, *, cause=None, now=None):
     vals = values(cid, online)
-    last = _last_values.get(key)
-    if not force and cause is None and last and last[0] == vals and now - last[1] < REPORT_EVERY:
-        return True
-    ok = ap.report(key, vals, cause=cause) if cause else ap.report(key, vals)
-    if ok:
-        _last_values[key] = (vals, now)
-    return ok
+    return ap.report(key, vals, cause=cause) if cause else ap.report(key, vals)
 
 
 def sync_once(now=None):

@@ -111,18 +111,17 @@ def _settled(hg: str, tid: str, predicate=None):
     return wait
 
 
-async def _listed(client, hg: str) -> dict:
-    return {t.id: t for t in await client.timers_by_homegroup(hg)}
+# Each write below is sent once (cloud.write never retries one), so none of them reads first to
+# skip a write a retry already made; the wait after it is a read.
 
 
 def _create(hg: str, cid: str, tid: str, s: dict, td) -> None:
     async def go(client):
-        if tid not in await _listed(client, hg):  # a retry after the first try went through
-            await client.create_timer(cid, hg, name=s["name"], on_time=td.on_time, off_time=td.off_time,
-                                      pattern=s["pattern"], timer_type=td.timer_type,
-                                      days_of_week=td.days_of_week, start_date=td.start_date,
-                                      end_date=td.end_date, on_offset_minutes=td.on_offset_minutes,
-                                      timer_id=tid)
+        await client.create_timer(cid, hg, name=s["name"], on_time=td.on_time, off_time=td.off_time,
+                                  pattern=s["pattern"], timer_type=td.timer_type,
+                                  days_of_week=td.days_of_week, start_date=td.start_date,
+                                  end_date=td.end_date, on_offset_minutes=td.on_offset_minutes,
+                                  timer_id=tid)
         await _settled(hg, tid)(client)
     send.write(go, invalidate=("timers",))
 
@@ -154,8 +153,7 @@ def _enable(hg: str, cid: str, tid: str, enabled: bool) -> None:
 
 def _delete(hg: str, cid: str, tid: str) -> None:
     async def go(client):
-        if tid in await _listed(client, hg):
-            await client.delete_timer(cid, tid)
+        await client.delete_timer(cid, tid)
         await client.wait_for_timer(hg, tid, present=False, timeout=TIMER_WAIT)
     send.write(go, invalidate=("timers",))
 

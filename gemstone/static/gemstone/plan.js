@@ -223,7 +223,8 @@
 
   // ------------------------------------------------------------ editor
   function blank() {
-    const lights = (S.controllers || []).map((c) => c.id);
+    // A new schedule starts on the lights the hub can change.
+    const lights = (S.controllers || []).filter((c) => c.connected).map((c) => c.id);
     return { id: null, name: '', lights, design: null, repeat: 'daily', days: [5, 6], start: '12-24', end: '12-26',
       on: 'sunset', ontime: '18:00', offset: 0, off: 'time', offtime: '22:00', enabled: true };
   }
@@ -274,6 +275,16 @@
     lights.textContent = '';
     (S.controllers || []).forEach((c) => {
       const on = F.lights.includes(c.id);
+      if (!c.connected) {
+        // Dimmed and can't be changed until the hub connects it (a schedule on it can't be saved).
+        const b = h('button', 'pl-pick idle' + (on ? ' on' : ''));
+        b.disabled = true;
+        b.appendChild(h('span', 'pl-ck', on ? '✓' : ''));
+        b.appendChild(document.createTextNode(c.name));
+        b.appendChild(h('small', 'pl-idle', 'Not connected'));
+        lights.appendChild(b);
+        return;
+      }
       const b = h('button', 'pl-pick' + (on ? ' on' : ''));
       b.appendChild(h('span', 'pl-ck', on ? '✓' : ''));
       b.appendChild(document.createTextNode(c.name));

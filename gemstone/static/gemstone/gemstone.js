@@ -56,18 +56,25 @@
     const a = (window.crypto && crypto.getRandomValues) ? Array.from(crypto.getRandomValues(new Uint32Array(3))) : [Date.now(), Math.random() * 1e9, Math.random() * 1e9];
     return 'gs' + a.map((n) => Math.floor(n).toString(36)).join('');
   }
+  // Outside the hub shell there is no ticket. Guests aren't told about the hub.
+  const NO_SHELL = () => (S.admin ? 'Open Gemstone on the hub screen to change the lights'
+    : 'Open Gemstone from the home screen.');
   const cmdDeps = {
     id: newId,
     ticket: (req) => (window.bdh && window.bdh.ticket ? window.bdh.ticket(req)
-      : Promise.reject(Object.assign(new Error('Open Gemstone on the hub screen to change the lights'), { code: 'no_shell' }))),
+      : Promise.reject(Object.assign(new Error(NO_SHELL()), { code: 'no_shell' }))),
     post: (body) => api(url('command'), body),
+    // Until the hub has a final answer the change stays pending (GemstoneCore.command polls this).
+    status: (id) => api(url('commandStatus', id)),
   };
-  // Send ``control`` = ``value`` to each controller in ``ids``. Throws when none changed; a toast
-  // names the ones that didn't when only some did. Resolves to { correlation, results }.
+  // Send ``control`` = ``value`` to each controller in ``ids`` and wait for the hub's final answer.
+  // Throws when none changed (``unconfirmed`` set when it may have: the lights didn't show it);
+  // a toast names the ones that didn't when only some did. Resolves to { correlation, results }.
   async function cmd(ids, control, value, correlation) {
     const res = await Core.command(cmdDeps, S.controllers, ids, control, value, correlation);
     const sum = Core.summarize(res.results);
     if (sum.level === 'fail') throw new Error(sum.text);
+    if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true });
     if (sum.level === 'partial') toast(sum.text, true);
     return res;
   }
@@ -109,7 +116,8 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { t.hidden = true; }, action ? 8000 : 4000);
   }
-  const fail = (e) => toast(e.message || String(e), true);
+  // "Not confirmed" isn't a failure (it may have changed): no red.
+  const fail = (e) => toast(e.message || String(e), !(e && e.unconfirmed));
 
   const pop = $('gs-pop');
   function openPop(anchor, build, cls) {
@@ -142,13 +150,25 @@
   const ctrlById = (id) => ctrls().find((c) => c.id === id);
   let sel = [];
   try { sel = JSON.parse(localStorage.getItem('gs-sel') || '[]') || []; } catch (e) { sel = []; }
+  // Only connected lights can be selected: a light the hub hasn't connected never looks changeable.
+  const live = () => ctrls().filter((c) => c.connected);
+  const idleCtrls = () => ctrls().filter((c) => !c.connected);
   function fixSel() {
-    const ids = ctrls().map((c) => c.id);
+    const ids = live().map((c) => c.id);
     sel = sel.filter((i) => ids.includes(i));
     if (!sel.length) sel = ids.slice();
   }
-  const selCtrls = () => sel.map(ctrlById).filter(Boolean);
-  const namesOf = (list) => list.map((c) => c.name).join(' + ');
+  const selCtrls = () => sel.map(ctrlById).filter((c) => c && c.connected);
+  const namesOf = (list) => Core.andList(list.map((c) => c.name));
+  // What a light the hub hasn't connected says instead of On or Off.
+  const IDLE_WORD = () => Core.lightLabel(null, !!S.admin).text;
+  // Tapping something that needs a connected light points at the note at the top.
+  function flashWait() {
+    const w = $('gs-wait');
+    if (!w || w.hidden) return;
+    w.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    w.classList.remove('flash'); void w.offsetWidth; w.classList.add('flash');
+  }
   function saveSel() { try { localStorage.setItem('gs-sel', JSON.stringify(sel)); } catch (e) { /* private mode */ } }
 
   function thumb(c) {
@@ -162,8 +182,20 @@
       box.textContent = '';
       box.hidden = ctrls().length < 2;
       ctrls().forEach((c) => {
+        if (!c.connected) {
+          // Dimmed, never ticked, can't be selected: tapping it shows why.
+          const b = h('button', Core.chipClass(c, false));
+          b.setAttribute('aria-disabled', 'true');
+          b.title = c.name + ': ' + IDLE_WORD();
+          b.appendChild(h('span', 'ck', '✓'));
+          b.appendChild(thumb(c));
+          b.appendChild(document.createTextNode(c.name));
+          b.onclick = flashWait;
+          box.appendChild(b);
+          return;
+        }
         const on = sel.includes(c.id);
-        const b = h('button', 'chip-c' + (on ? ' on' : '') + (c.online ? '' : ' off'));
+        const b = h('button', Core.chipClass(c, on));
         b.appendChild(h('span', 'ck', '✓'));
         b.appendChild(thumb(c));
         b.appendChild(document.createTextNode(c.name));
@@ -510,6 +542,13 @@
     return { pattern: st.pattern, on: !!st.on, preview: false };
   }
   function heroText(list, nameId, subId, aId) {
+    if (!list.length) {
+      // Nothing connected: the picture, never On or Off.
+      if (aId) $(aId).textContent = '';
+      $(nameId).textContent = ctrls().length ? IDLE_WORD() : '—';
+      $(subId).textContent = '';
+      return;
+    }
     const first = list[0], s = shown(first);
     if (aId) $(aId).textContent = s.preview ? 'Preview' : 'Now playing';
     if (s.preview) {
@@ -707,14 +746,12 @@
     }
     msg.hidden = !msg.textContent;
     // Lights the hub hasn't connected yet show what they're doing but can't be changed.
-    const wait = $('gs-wait'), idle = selCtrls().filter((c) => !c.connected);
+    const wait = $('gs-wait'), idle = idleCtrls();
     if (wait) {
       wait.hidden = SETUP || !S.configured || !idle.length;
-      $('gs-wait-text').textContent = !idle.length ? ''
-        : S.admin ? namesOf(idle) + (idle.length === 1 ? ' isn\u2019t' : ' aren\u2019t') + ' connected yet. Connect in Settings \u2192 Connectors to change ' + (idle.length === 1 ? 'it' : 'them') + ' here.'
-          : namesOf(idle) + ' can\u2019t be changed right now.';
+      $('gs-wait-text').textContent = Core.waitNote(idle.map((c) => c.name), !!S.admin);
     }
-    root.classList.toggle('gs-waiting', !!idle.length && idle.length === selCtrls().length);
+    root.classList.toggle('gs-waiting', !!ctrls().length && !live().length);
   }
 
   function renderView() {
@@ -754,7 +791,7 @@
     // insets for the other selected controllers
     // Insets (and their canvases) are kept per controller and only updated,
     // so re-rendering doesn't pile up canvases on the display.
-    const ins = $('t-insets'), want = list.slice(1, 4);
+    const ins = $('t-insets'), want = list.slice(1).concat(idleCtrls()).slice(0, 3);
     const keep = new Set(want.map((c) => c.id));
     insets.forEach((v, id) => { if (!keep.has(id)) insets.delete(id); });
     want.forEach((c, i) => {
@@ -764,16 +801,23 @@
         const pic = h('div', 'pic'); b.appendChild(pic);
         const lb = h('div', 'lb'), tx = h('div'), nm = h('b'), sub = h('small'), dot = h('span', 'dot');
         tx.append(nm, sub); lb.append(tx, dot); b.appendChild(lb);
-        b.onclick = () => { sel = [c.id].concat(sel.filter((x) => x !== c.id)); saveSel(); renderView(); };
+        b.onclick = () => {
+          if (!ctrlById(c.id) || !ctrlById(c.id).connected) { flashWait(); return; }
+          sel = [c.id].concat(sel.filter((x) => x !== c.id)); saveSel(); renderView();
+        };
         b._scene = new Scene(pic, { small: true });
         it = { b, nm, sub, dot };
         insets.set(c.id, it);
       }
-      const on = !!(c.state && c.state.on);
+      it.b._c = c;
       it.nm.textContent = c.name;
-      it.sub.textContent = on ? ((c.state.pattern && c.state.pattern.name) || 'On') : 'Off';
-      it.dot.style.background = on ? '#3ddc84' : '';
-      it.dot.style.boxShadow = on ? '0 0 8px #3ddc84' : '';
+      it.b.classList.toggle('idle', !c.connected);
+      // A light that isn't connected never says On or Off and has no dot.
+      const lab = Core.lightLabel(c, !!S.admin);
+      it.sub.textContent = lab.text;
+      it.dot.hidden = !lab.dot;
+      it.dot.style.background = lab.dot === 'on' ? '#3ddc84' : '';
+      it.dot.style.boxShadow = lab.dot === 'on' ? '0 0 8px #3ddc84' : '';
       it.b._scene.set(c);
       if (ins.children[i] !== it.b) ins.insertBefore(it.b, ins.children[i] || null);
     });
@@ -1466,7 +1510,8 @@
     return { on: !!st.on, name: st.on && st.pattern ? st.pattern.name || 'a pattern' : '' };
   }
   async function startTry() {
-    const list = selCtrls(), ids = sel.slice();
+    // Only connected lights are tried on; a light the hub can't change is left as it is.
+    const list = selCtrls(), ids = list.map((c) => c.id);
     if (!list.length || T) return;
     const h0 = houseNow();
     T = { prevName: h0.name, prevOn: h0.on, undo: null, ids, timer: null, at: Date.now(), before: list.map((c) => [c, c.state]) };
@@ -1721,6 +1766,16 @@
     box.hidden = cs.length < 2;
     $('s-acct').textContent = '';
     $('s-acct').append(h('b', '', '✓ '), document.createTextNode('Gemstone connected · ' + cs.length + (cs.length === 1 ? ' controller' : ' controllers')));
+    const idleBox = $('s-idle');
+    if (idleBox) {
+      idleBox.textContent = '';
+      cs.filter((x) => !x.connected).forEach((x) => {
+        const row = h('div', 's-idle-row');
+        row.append(h('i', 'fa-solid fa-triangle-exclamation'), document.createTextNode(' ' + Core.setupIdleLine(x.name)));
+        idleBox.appendChild(row);
+      });
+      idleBox.hidden = !idleBox.children.length;
+    }
     const lay = c.layout || {};
     const th = $('s-thumb'); th.textContent = '';
     if (lay.photo) th.style.backgroundImage = 'url("' + photoUrl(c) + '")';
@@ -1996,9 +2051,10 @@
     if (view === 'tonight') {
       const pat = withBright(sh.pattern);
       scenes.t && scenes.t.draw(pat, sh.on, t);
-      $('t-insets').querySelectorAll('.inset').forEach((b, i) => {
-        const c = selCtrls()[i + 1];
-        if (b._scene && c) b._scene.draw(c.state && c.state.pattern, c.state && c.state.on, t);
+      $('t-insets').querySelectorAll('.inset').forEach((b) => {
+        const c = b._c && ctrlById(b._c.id);
+        // A light that isn't connected is drawn dark: the picture never says it's on.
+        if (b._scene && c) b._scene.draw(c.state && c.state.pattern, !!(c.connected && c.state && c.state.on), t);
       });
       if (pinned) {
         const pc = $('m-ph');

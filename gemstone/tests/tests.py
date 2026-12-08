@@ -335,37 +335,38 @@ class ServiceTests(Fresh, TestCase):
             service.check_ids([])
 
     def test_play_applies_to_every_selected_controller_and_undoes(self):
-        out = service.play(["house", "tub"], {"kind": "solid", "color": "#ff0000", "name": "Red"})
+        out = service.play(["house", "tub"], {"kind": "solid", "color": "#ff0000", "name": "Red"}, admin=True)
         self.assertEqual(out["on"], "House + Hot Tub")
         self.assertEqual([a[0] for a in self.fake.ops("play")], ["house", "tub"])
         self.assertEqual(self.fake.states["tub"]["pattern"]["colors"], [0xFF])
-        service.undo(out["undo"])
+        self.fake.writes.clear()
+        service.undo(out["undo"], admin=True)
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Warm white")
-        self.assertEqual(self.fake.states["tub"]["pattern"]["name"], "Blue")
         self.assertFalse(self.fake.states["tub"]["onState"])
+        # One write per controller: what it played (it was on), or off (it was off).
+        self.assertEqual([(w[0], w[1][0]) for w in self.fake.writes], [("play", "house"), ("on", "tub")])
         with self.assertRaises(service.Invalid):
-            service.undo(out["undo"])
+            service.undo(out["undo"], admin=True)
 
     def test_show_on_house_try_reverts_to_what_was_playing(self):
         """Create's "Show on house" must be undoable back to the old pattern, and off stays off."""
         spec = {"colors": ["#ff0000"], "animation": "chase", "name": "Mine"}
-        out = service.live(["house", "tub"], spec, start=True)
+        out = service.live(["house", "tub"], spec, start=True, admin=True)
         self.assertIn("undo", out)
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Mine")
         self.assertTrue(self.fake.states["tub"]["onState"])
         # Later edits during the try don't take a new snapshot (that would undo to the design).
-        self.assertNotIn("undo", service.live(["house", "tub"], dict(spec, colors=["#00ff00"])))
-        service.undo(out["undo"])
+        self.assertNotIn("undo", service.live(["house", "tub"], dict(spec, colors=["#00ff00"]), admin=True))
+        service.undo(out["undo"], admin=True)
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Warm white")
-        self.assertEqual(self.fake.states["tub"]["pattern"]["name"], "Blue")
         self.assertFalse(self.fake.states["tub"]["onState"])
 
     def test_play_saved_and_library_patterns_by_id(self):
-        service.play(["tub"], {"id": "p-lib"})
-        service.play(["house"], {"id": "p-ours"})
+        service.play(["tub"], {"id": "p-lib"}, admin=True)
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         self.assertEqual(self.fake.ops("play"), [("tub", "Candy cane"), ("house", "Sunset")])
         with self.assertRaises(service.Invalid):
-            service.play(["house"], {"id": "p-unknown"})
+            service.play(["house"], {"id": "p-unknown"}, admin=True)
 
     def test_library_and_ours(self):
         lib = service.library()
@@ -378,9 +379,9 @@ class ServiceTests(Fresh, TestCase):
     def test_plays_are_counted_per_pattern(self):
         """Groups sort by what this hub has played; "Recently played" lists the latest."""
         self.assertEqual(service.plays(), {})
-        service.play(["tub"], {"id": "p-lib"})
-        service.play(["house"], {"id": "p-lib"})
-        service.play(["house"], {"id": "p-ours"})
+        service.play(["tub"], {"id": "p-lib"}, admin=True)
+        service.play(["house"], {"id": "p-lib"}, admin=True)
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         got = service.plays()
         self.assertEqual((got["p-lib"]["n"], got["p-ours"]["n"]), (2, 1))
         self.assertGreaterEqual(got["p-ours"]["at"], got["p-lib"]["at"])
@@ -470,7 +471,7 @@ class ServiceTests(Fresh, TestCase):
 
     def test_outside_plays_ignore_hub_plays_and_lights_off(self):
         service.note_outside_plays(NOW)
-        service.play(["house"], {"id": "p-ours"})
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         cloud.forget("state:")
         self.assertEqual(service.note_outside_plays(NOW), [])
         self.assertEqual(service.plays()["p-ours"]["n"], 1)
@@ -651,8 +652,8 @@ class AutopilotBackstopTests(Fresh, TestCase):
 
     def test_whatever_was_sent_in_the_evening_goes_off(self):
         sends = {
-            "play": lambda: service.play(["house"], {"kind": "solid", "color": "#00ff00"}),
-            "live": lambda: service.live(["house"], {"colors": ["#ff0000"], "animation": "starry"}),
+            "play": lambda: service.play(["house"], {"kind": "solid", "color": "#00ff00"}, admin=True),
+            "live": lambda: service.live(["house"], {"colors": ["#ff0000"], "animation": "starry"}, admin=True),
             "brightness": lambda: service.brightness(["house"], 40),
             "power": lambda: service.power(["house"], True, admin=True),
             "guest power": lambda: service.power(["house"], True, admin=False, now=self.local(19)),
@@ -734,7 +735,7 @@ class ActivityTests(Fresh, TestCase):
     def test_every_command_is_logged_with_who_sent_it(self):
         tok = core.actor.set("guest")
         try:
-            service.play(["house", "tub"], {"kind": "solid", "color": "#00ff00"})
+            service.play(["house", "tub"], {"kind": "solid", "color": "#00ff00"}, admin=True)
             service.power(["tub"], False, admin=False)
         finally:
             core.actor.reset(tok)
@@ -873,9 +874,9 @@ class AutopilotTests(Fresh, TestCase):
         self.assertFalse(service.enforce_dark(self.local(22)))
         # Playing something by hand wins over "lights off tonight", per controller (each
         # hub command is for one controller).
-        service.play(["house"], {"id": "p-lib"})
+        service.play(["house"], {"id": "p-lib"}, admin=True)
         self.assertEqual(service.dark()["ids"], ["tub"])
-        service.play(["tub"], {"id": "p-lib"})
+        service.play(["tub"], {"id": "p-lib"}, admin=True)
         self.assertIsNone(service.dark())
         service.set_dark(True, now=self.local(19))
         self.assertFalse(service.enforce_dark(timezone.make_aware(dt.datetime(2026, 11, 22, 6, 1))))
@@ -1075,7 +1076,7 @@ class ViewTests(Fresh, TestCase):
         self.assertEqual(self.fake.writes, [])
 
     def test_ours_includes_play_history(self):
-        service.play(["house"], {"id": "p-ours"})
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         plays = self.client.get(reverse("gemstone_ours")).json()["plays"]
         self.assertEqual(plays["p-ours"]["n"], 1)
 
@@ -1084,13 +1085,13 @@ class ViewTests(Fresh, TestCase):
         names = [a for _, a in service.ANIMATIONS] + list(service.MORE_ANIMATIONS)
         for anim in names:
             spec = {"colors": ["#ff0000", "#00ff00"], "animation": anim}
-            service.live(["house", "tub"], spec)
-        out = service.live(["house"], {"colors": ["#ff0000"]}, start=True)
-        service.undo(out["undo"])
+            service.live(["house", "tub"], spec, admin=True)
+        out = service.live(["house"], {"colors": ["#ff0000"]}, start=True, admin=True)
+        service.undo(out["undo"], admin=True)
         for ref in ({"kind": "solid", "color": "#00ff00", "name": "Green"},
                     {"kind": "solid", "color": service.WARM_HEX},
                     {"kind": "spec", "spec": {"colors": ["#0000ff"], "animation": "chase"}}):
-            service.play(["house"], ref)
+            service.play(["house"], ref, admin=True)
         r = self.post("gemstone_design", {"pattern": {"colors": ["#ff0000"], "animation": "starry"}})
         self.assertEqual(r.status_code, 200, r.content)
         again = self.post("gemstone_design", {"id": r.json()["id"], "pattern": {"colors": ["#00ff00"]}})
@@ -1129,6 +1130,20 @@ class ViewTests(Fresh, TestCase):
             self.assertContains(page, 'id="ap"')
             self.assertContains(page, 'data-autopilot-url="/gemstone/api/autopilot/"')
             self.assertEqual(self.client.get(reverse("gemstone_autopilot_api")).status_code, 200)
+
+    def test_page_can_follow_a_command_to_its_end(self):
+        page = self.client.get(reverse("gemstone_index"))
+        self.assertContains(page, 'data-command-status-url="/gemstone/api/command/CID/"')
+
+    def test_autopilot_says_which_lights_are_not_connected(self):
+        status = {"house": "connected", "tub": "found"}
+        with patch("gemstone.views.is_admin", return_value=True), \
+                patch("gemstone.views.reads.hub", side_effect=lambda cid: {"key": cid, "status": status.get(cid, "found")}):
+            data = self.client.get(reverse("gemstone_autopilot_api")).json()
+        got = {c["id"]: c["connected"] for c in data["controllers"]}
+        self.assertTrue(got)
+        for cid, connected in got.items():
+            self.assertEqual(connected, status.get(cid) == "connected", cid)
 
     def test_guest_cannot_clear_limit(self):
         with self.assertRaises(service.Forbidden):
@@ -1279,7 +1294,7 @@ class ViewTests(Fresh, TestCase):
 
     @patch("gemstone.views.is_admin", return_value=True)
     def test_deleting_the_live_design_leaves_the_lights_alone(self, _admin):
-        service.play(["house"], {"id": "p-ours"})
+        service.play(["house"], {"id": "p-ours"}, admin=True)
         self.fake.writes.clear()
         self.assertEqual(self.delete("p-ours").status_code, 200)
         self.assertEqual([w[0] for w in self.fake.writes], ["delete_pattern"])

@@ -578,9 +578,40 @@ def drop_legacy_rules() -> bool:
     return True
 
 
-def until() -> dict | None:
+def _rules_account() -> str:
+    """The account armed rules belong to: the command's pinned one, else the saved one."""
+    return cloud.account_hash(cloud.credentials())
+
+
+def until_rules() -> dict:
+    """``{controller id: {"at", "from", "guest"}}``: "keep on until", per controller, for this account.
+
+    Stored as ``{"account", "lights"}``: rules armed under another account (the
+    settings changed since) are never enforced or shown.
+    """
     drop_legacy_rules()
-    return app_state(APP).get("until")
+    v = app_state(APP).get("until")
+    if not isinstance(v, dict) or not isinstance(v.get("lights"), dict) or v.get("account") != _rules_account():
+        return {}
+    return {str(k): dict(r) for k, r in v["lights"].items() if isinstance(r, dict) and r.get("at")}
+
+
+def save_until(lights: dict) -> None:
+    store = app_state(APP)
+    if lights:
+        store.set("until", {"account": _rules_account(), "lights": lights})
+    else:
+        store.delete("until")
+
+
+def until() -> dict | None:
+    """The armed "keep on until" rules: ``{"at": earliest, "ids", "guest", "lights": per controller}``."""
+    rules = until_rules()
+    if not rules:
+        return None
+    first = min(rules.values(), key=lambda r: dt.datetime.fromisoformat(r["at"]))
+    return {"at": first["at"], "ids": sorted(rules), "guest": any(r.get("guest") for r in rules.values()),
+            "lights": rules}
 
 
 # ---------------------------------------------------------------- autopilot and its schedule
@@ -814,9 +845,20 @@ def sunset_today(now=None) -> dt.datetime | None:
 # --- lights off tonight
 
 def dark() -> dict | None:
-    """``{"until": iso}`` while the lights are being kept off for the night."""
+    """``{"until": iso, "ids"}`` while the lights are being kept off for the night (this account's)."""
     drop_legacy_rules()
-    return app_state(APP).get("dark")
+    v = app_state(APP).get("dark")
+    if not isinstance(v, dict) or v.get("account") != _rules_account():
+        return None
+    return v
+
+
+def save_dark(value: dict | None) -> None:
+    store = app_state(APP)
+    if value:
+        store.set("dark", dict(value, account=_rules_account()))
+    else:
+        store.delete("dark")
 
 
 def _morning(now) -> dt.datetime:
