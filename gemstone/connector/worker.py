@@ -224,8 +224,18 @@ def _run(stop):
     _wake.wait(20)
     while not stop.is_set():
         _wake.clear()
-        tick()
+        _guarded_tick()
         _wake.wait(TICK)
+
+
+def _guarded_tick():
+    """One poll that can never end the thread. Anything a poll raises (a broker that is
+    restarting, a credentials read, the operation itself) is logged by type and the next poll
+    runs on schedule; a dead worker would stop registering and reporting until a restart."""
+    try:
+        tick()
+    except Exception as exc:  # noqa: BLE001 - keep polling; never log upstream text
+        log.error("Gemstone poll failed (%s); trying again in %ss", type(exc).__name__, TICK)
 
 
 def should_start():
