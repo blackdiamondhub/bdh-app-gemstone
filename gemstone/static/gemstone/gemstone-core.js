@@ -394,18 +394,69 @@
     if (phase === 'seen') return { pill: seen || 'Done', line: '', tone: 'ok' };
     return Object.assign({}, PILL[phase] || PILL.notsent);
   }
-  // One phase for a change sent to several lights: 'seen' only when every one was seen to change;
-  // otherwise "not confirmed" if any may have changed, else "not sent".
+  // One phase for a change sent to several lights, the worst outcome: "not sent" (red) if any
+  // wasn't sent, else "not confirmed" (amber) if any may not have changed, else 'seen' (green).
   function resultPhase(results) {
     if (!results || !results.length) return 'notsent';
     if (results.every((r) => r.ok)) return 'seen';
-    if (results.some((r) => !r.ok && r.unconfirmed)) return 'unconfirmed';
-    return 'notsent';
+    if (results.some((r) => !r.ok && !r.unconfirmed)) return 'notsent';
+    return 'unconfirmed';
+  }
+  // The pill for a change to several lights: the worst outcome's pill; when the lights didn't
+  // all end the same way, the second line says which did what ("Changed on House. Couldn't send
+  // to Hot Tub. Try again."). Names only, never a reason code.
+  function resultFor(results, seen) {
+    const phase = resultPhase(results);
+    const r = resultPill(phase, seen);
+    if (phase === 'seen') return r;
+    const ok = results.filter((x) => x.ok), unk = results.filter((x) => !x.ok && x.unconfirmed);
+    const bad = results.filter((x) => !x.ok && !x.unconfirmed);
+    if (!ok.length && !(unk.length && bad.length)) return r; // every light the same: the plain words
+    const names = (xs) => andList(xs.map((x) => x.name));
+    const parts = [];
+    if (ok.length) parts.push('Changed on ' + names(ok) + '.');
+    if (unk.length) parts.push(names(unk) + ' may not have changed.');
+    if (bad.length) parts.push('Couldn\u2019t send to ' + names(bad) + '. Try again.');
+    r.line = parts.join(' ');
+    return r;
+  }
+  // The hero's second line: which lights are on and, when they play different patterns, what
+  // each one plays ("Warm white on House · Blue on Hot Tub"), so the hero never says a pattern
+  // plays on a light that's showing another one.
+  // The hero's big line: the pattern every lit light plays, "Lights on" when they play different
+  // ones (the line under it says which), "Lights off" only when no light is on.
+  function heroName(list) {
+    const on = (list || []).filter((c) => c.state && c.state.on);
+    if (!on.length) return (list || []).length ? 'Lights off' : '\u2014';
+    const p = (c) => c.state.pattern || {}, key = (c) => String(p(c).id || p(c).name || '');
+    if (!on.every((c) => key(c) === key(on[0]))) return 'Lights on';
+    return p(on[0]).name || 'On';
+  }
+  function statusLine(list) {
+    if (!list || !list.length) return '';
+    const isOn = (c) => !!(c.state && c.state.on);
+    const on = list.filter(isOn), off = list.filter((c) => !isOn(c));
+    const names = (xs) => andList(xs.map((c) => c.name));
+    if (!on.length) return 'Off \u00b7 ' + names(list);
+    const pat = (c) => c.state.pattern || {};
+    const key = (c) => String(pat(c).id || pat(c).name || '');
+    let head;
+    if (on.every((c) => key(c) === key(on[0]))) {
+      head = 'Playing on ' + names(on);
+    } else {
+      const groups = [];
+      on.forEach((c) => {
+        const g = groups.find((x) => x.k === key(c));
+        if (g) g.cs.push(c); else groups.push({ k: key(c), name: pat(c).name || 'On', cs: [c] });
+      });
+      head = groups.map((g) => g.name + ' on ' + names(g.cs)).join(' \u00b7 ');
+    }
+    return head + (off.length ? ' \u00b7 ' + names(off) + ' off' : '');
   }
   // The words for a state the lights were seen in.
   const seenWords = (on, pattern) => (on ? 'Playing ' + ((pattern && pattern.name) || 'the lights') : 'Lights off');
 
-  const api = { PILL, PILL_MS, pendingPhase, progress, resultPill, resultPhase, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
+  const api = { PILL, PILL_MS, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
     dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;

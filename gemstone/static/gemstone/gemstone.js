@@ -507,14 +507,15 @@
     let res = { results: [] };
     try { res = await Core.command(deps, S.controllers, me.ids, control, value); } catch (e) { /* not sent */ }
     pending--;
-    const phase = Core.resultPhase(res.results);
-    // Seen: now it's a fact. Otherwise the hero keeps the last state the lights were seen in.
-    if (phase === 'seen') {
-      list.forEach((c) => { c.state = Object.assign({}, c.state, { on: me.on }, me.pattern ? { pattern: me.pattern } : {}); });
-    }
+    // Each light seen to change: now that's a fact for it. The others keep the last state they
+    // were seen in, so the hero and each light's card agree with what the lights showed.
+    const seenIds = new Set(res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)));
+    list.forEach((c) => {
+      if (seenIds.has(String(c.id))) c.state = Object.assign({}, c.state, { on: me.on }, me.pattern ? { pattern: me.pattern } : {});
+    });
     if (W === me) W = null;
     if (tok === resTok) {
-      const r = Core.resultPill(phase, Core.seenWords(me.on, me.pattern || ((list[0] || {}).state || {}).pattern));
+      const r = Core.resultFor(res.results, Core.seenWords(me.on, me.pattern || ((list[0] || {}).state || {}).pattern));
       const shell = res.results.find((x) => x.code === 'no_shell');
       if (shell) r.line = shell.error; // outside the hub's page: say where to open it
       showResult(r);
@@ -599,8 +600,8 @@
       $(subId).textContent = 'On the picture only · real lights unchanged';
       return;
     }
-    $(nameId).textContent = first ? (s.on ? ((s.pattern && s.pattern.name) || 'On') : 'Lights off') : '—';
-    $(subId).textContent = statusLine(list);
+    $(nameId).textContent = Core.heroName(list);
+    $(subId).textContent = Core.statusLine(list);
   }
   const playPattern = (p) => choose({ id: p.id }, p);
   const SOLIDS = [['Warm white', '#fff1e0'], ['White', '#ffffff'], ['Red', '#e3262b'], ['Orange', '#ff7a1a'], ['Gold', '#ffb800'],
@@ -822,12 +823,6 @@
   // While the brightness slider is moving the pictures follow it before the lights do.
   const withBright = (p) => (brightLive && p && bright != null
     ? Object.assign({}, p, { brightness: Math.round(Math.max(1, bright) * 255 / 100) }) : p);
-  function statusLine(list) {
-    const on = list.filter((c) => c.state && c.state.on);
-    if (!list.length) return '';
-    if (!on.length) return 'Off · ' + namesOf(list);
-    return 'Playing on ' + namesOf(on) + (on.length < list.length ? ' · ' + namesOf(list.filter((c) => !on.includes(c))) + ' off' : '');
-  }
   function renderTonight() {
     const list = selCtrls(), first = list[0];
     const sc = heroScene('t', $('t-hero'));
@@ -1439,9 +1434,9 @@
         let res = { results: [] };
         try { res = await Core.command(deps, S.controllers, lit.map((c) => c.id), 'brightness_pct', pct); } catch (e) { /* not sent */ }
         pending--;
-        const phase = Core.resultPhase(res.results);
-        if (phase === 'seen') lit.forEach((c) => { if (c.state.pattern) c.state.pattern.brightness = Math.round(pct * 255 / 100); });
-        if (tok === resTok) showResult(Core.resultPill(phase, 'Brightness ' + pct + '%'));
+        const seenIds = new Set(res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)));
+        lit.forEach((c) => { if (seenIds.has(String(c.id)) && c.state.pattern) c.state.pattern.brightness = Math.round(pct * 255 / 100); });
+        if (tok === resTok) showResult(Core.resultFor(res.results, 'Brightness ' + pct + '%'));
         if (!pending) refreshSoon(2000);
       }, 300);
     };

@@ -8,6 +8,7 @@ test (``ExecuteHarness`` is strict).
 
 import ast
 import datetime as dt
+import itertools
 import pathlib
 import threading
 from unittest.mock import patch
@@ -595,6 +596,58 @@ class OperationTests(ConnectorCase):
         self.assertEqual(self.sent_by, [])  # ... and nothing was written, through either client
         self.assertEqual(self.vendor.writes, [])
 
+    def test_an_account_change_during_preflight_writes_nothing(self):
+        """The saved account is checked again after the hub's preflight, right before the write."""
+        real = ap.preflight
+        switched = []
+
+        def preflight(cmd):
+            out = real(cmd)
+            self.broker.settings[("gemstone", "gemstone_email")] = OTHER  # while the hub answered
+            switched.append(out)
+            return out
+
+        with patch.object(ap, "preflight", preflight):
+            state, reason = self.send(self.keys["house"], "power", False)
+        self.assertEqual(switched, [None])  # preflight passed: the permit was taken once
+        self.assertEqual(self.sent_by, [])
+        self.assertEqual(self.vendor.writes, [])
+        self.assertEqual(self.fake.ops("on"), [])
+        self.assertNotIn(OTHER, self.logins)  # no new login for the new account either
+        # Nothing was sent; the permit was taken, so the S4 seam allows no refusal any more: the
+        # attempt is uncertain and the hub settles the command from the readings ("Not confirmed"
+        # when they don't show the change; the light stays as it was).
+        self.assertEqual((state, reason), ("accepted", None))
+        (rec,) = self.hub.commands.values()
+        self.assertEqual([a["state"] for a in rec["attempts"]], ["uncertain"])
+        self.assertIs(self.fake.states["house"]["onState"], True)
+
+    def test_after_preflight_a_changed_account_gives_no_answer_and_no_write(self):
+        """write.execute's own answer, before the runtime maps it."""
+        from gemstone.connector import write as gem_write
+
+        captured = []
+        real = gem_write.execute
+
+        def execute(appliance, cmd):
+            out = real(appliance, cmd)
+            captured.append(out)
+            return out
+
+        real_pf = ap.preflight
+
+        def preflight(cmd):
+            out = real_pf(cmd)
+            self.broker.settings[("gemstone", "gemstone_email")] = OTHER
+            return out
+
+        with patch.object(gem_write, "execute", execute), patch.object(ap, "preflight", preflight), \
+                self.assertLogs("gemstone", "WARNING") as logs:
+            self.send(self.keys["house"], "power", False)
+        self.assertEqual(captured, [None])  # no answer after the permit: never a refusal, never a resend
+        self.assertTrue(any("AccountChanged" in line for line in logs.output), logs.output)
+        self.assertEqual(self.vendor.writes, [])
+
     def test_the_send_by_time_is_checked_at_the_write_itself(self):
         real = ap.preflight
         late = []
@@ -761,9 +814,9 @@ class GuestRuleRaceTests(ConnectorCase):
     def racing_reads(self):
         """Both commands read the rules before either saves, if nothing stops them."""
         gate = threading.Barrier(2, timeout=0.5)
-        real = core.until_rules
+        real = core._until_store
 
-        def until_rules():
+        def until_store():
             out = real()
             try:
                 gate.wait()
@@ -771,7 +824,7 @@ class GuestRuleRaceTests(ConnectorCase):
                 pass
             return out
 
-        patch.object(core, "until_rules", until_rules).start()
+        patch.object(core, "_until_store", until_store).start()
 
     def test_two_concurrent_guest_commands_on_different_controllers_both_keep_their_deadline(self):
         self.racing_reads()
@@ -808,10 +861,10 @@ class GuestRuleRaceTests(ConnectorCase):
 
     def test_the_worker_skips_a_rule_re_armed_before_its_write(self):
         apply.set_until(["house"], "20:00", admin=True, now=self.local(19))
-        real = core.until_rules
+        real = core.all_until_rules
         calls = []
 
-        def until_rules():
+        def all_until_rules():
             out = real()
             calls.append(1)
             if len(calls) == 1:  # after the worker's first look, before its write
@@ -819,10 +872,161 @@ class GuestRuleRaceTests(ConnectorCase):
                     self.local(21, 30), self.local(20, 1), guest=True)))
             return out
 
-        with patch.object(apply, "until_rules", until_rules):
+        with patch.object(apply, "all_until_rules", all_until_rules):
             self.assertEqual(apply.enforce_until(self.local(20, 1)), [])
         self.assertEqual(self.fake.ops("on"), [])
         self.assertEqual(core.until_rules()["house"]["at"], self.local(21, 30).isoformat())
+
+    # -- a due "keep on until" and a guest turning the same light on, in every order
+
+    WORKER = ("W:read", "W:live", "W:write", "W:clear")
+    GUEST = ("G:arm", "G:write")
+
+    @classmethod
+    def orders(cls):
+        """Every interleaving of the worker's steps with the guest's, each keeping its own order."""
+        n = len(cls.WORKER) + len(cls.GUEST)
+        for at in itertools.combinations(range(n), len(cls.GUEST)):
+            w, g, out = iter(cls.WORKER), iter(cls.GUEST), []
+            for i in range(n):
+                out.append(next(g) if i in at else next(w))
+            yield tuple(out)
+
+    def interleave(self, order, arm=None):
+        """Run the worker's enforce_until and a guest's power-on in ``order``; the light ends on?"""
+        now = self.local(20, 1)
+        with cloud.operation():
+            apply.set_until(["house"], "20:00", admin=True, now=self.local(19))  # due at ``now``
+        self.fake.states["house"]["onState"] = True
+        self.fake.writes.clear()
+        turn = {"i": 0, "order": list(order)}
+        cv = threading.Condition()
+
+        def step(name, fn):
+            def run(*a, **kw):
+                who = threading.current_thread().name
+                label = f"{who}:{name}"
+                with cv:
+                    if not cv.wait_for(lambda: turn["order"][turn["i"]:turn["i"] + 1] == [label], timeout=5):
+                        raise AssertionError(f"{label} never got its turn in {order}")
+                try:
+                    return fn(*a, **kw)
+                finally:
+                    with cv:
+                        turn["i"] += 1
+                        cv.notify_all()
+            return run
+
+        def done(who):
+            # An actor that stopped early (the worker skipping a rule that isn't live) gives up its turns.
+            with cv:
+                turn["order"] = turn["order"][:turn["i"]] + [s for s in turn["order"][turn["i"]:]
+                                                              if not s.startswith(who + ":")]
+                cv.notify_all()
+
+        real_write = send.write
+
+        def write(fn, **kw):
+            return step("write", real_write)(fn, **kw)
+
+        patches = [patch.object(apply, "all_until_rules", step("read", core.all_until_rules)),
+                   patch.object(apply, "rule_live", step("live", core.rule_live)),
+                   patch.object(apply, "clear_until_if", step("clear", core.clear_until_if)),
+                   patch.object(apply, "arm_until", step("arm", arm or core.arm_until)),
+                   patch.object(apply.send, "write", write)]
+        errors = []
+
+        def worker_side():
+            try:
+                with cloud.operation():
+                    apply.enforce_until(now)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                done("W")
+
+        def guest_side():
+            try:
+                with cloud.operation():
+                    apply.power(["house"], True, admin=False, now=now)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                done("G")
+
+        for x in patches:
+            x.start()
+        try:
+            threads = [threading.Thread(target=worker_side, name="W"), threading.Thread(target=guest_side, name="G")]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(10)
+        finally:
+            for x in patches:
+                x.stop()
+        self.assertEqual(errors, [], order)
+        return now
+
+    def enforceable(self, now):
+        """The light is off, or its own rule turns it off by the guest's deadline."""
+        if not self.fake.states["house"]["onState"]:
+            return True
+        deadline = apply.guest_deadline(now)
+        rule = core.until_rules().get("house")
+        if rule is None or dt.datetime.fromisoformat(rule["at"]) > deadline:
+            return False
+        with cloud.operation():
+            apply.enforce_until(deadline)
+        return not self.fake.states["house"]["onState"]
+
+    def reset_rules(self):
+        app_state("gemstone").delete("until")
+
+    def test_a_due_off_and_a_guest_power_on_in_every_order_leave_no_light_on_without_a_deadline(self):
+        orders = list(self.orders())
+        self.assertEqual(len(orders), 15)
+        for order in orders:
+            with self.subTest(order=" ".join(order)):
+                self.reset_rules()
+                now = self.interleave(order)
+                self.assertTrue(self.enforceable(now))
+                self.assertEqual(core.retiring_rules(), {})  # the worker finished every retired rule
+
+    def test_arming_always_installs_a_fresh_rule(self):
+        with cloud.operation():
+            apply.set_until(["house"], "20:00", admin=True, now=self.local(19))
+            old = core.until_rules()["house"]
+            apply.power(["house"], True, admin=False, now=self.local(20, 1))  # old one due
+        new = core.until_rules()["house"]
+        self.assertNotEqual(new["rule"], old["rule"])
+        self.assertEqual(dt.datetime.fromisoformat(new["at"]), apply.guest_deadline(self.local(20, 1)))
+        self.assertEqual(list(core.retiring_rules()), [old["rule"]])  # still enforced, on its own id
+        with cloud.operation():
+            apply.set_until(["house"], "20:00", admin=True, now=self.local(19))
+            earlier = core.until_rules()["house"]
+            apply.power(["house"], True, admin=False, now=self.local(19, 30))  # still to come: time kept
+        kept = core.until_rules()["house"]
+        self.assertNotEqual(kept["rule"], earlier["rule"])
+        self.assertEqual(kept["at"], earlier["at"])
+
+    def test_negative_control_keeping_the_old_rule_leaves_a_light_on_with_no_deadline(self):
+        def keep_old(ids, at, now, *, guest, keep_earlier):
+            def cap(rules):
+                for cid in ids:
+                    cur = rules.get(cid)
+                    if keep_earlier and cur and dt.datetime.fromisoformat(cur["at"]) <= at:
+                        continue  # the old token survives: the worker's clear then removes the guest's limit
+                    rules[cid] = core.new_rule(at, now, guest=guest)
+            return core.change_until(cap)
+
+        bad = []
+        for order in self.orders():
+            self.reset_rules()
+            now = self.interleave(order, arm=keep_old)
+            if not self.enforceable(now):
+                bad.append(order)
+        self.assertIn(("W:read", "W:live", "G:arm", "W:write", "G:write", "W:clear"), bad)
 
     def test_lights_off_tonight_expiry_clears_only_the_night_it_saw(self):
         apply.set_dark(True, self.local(19), allowed={"house"})

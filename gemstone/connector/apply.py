@@ -33,20 +33,22 @@ from .core import (
     _pattern_cls,
     _resolve,
     _settings,
+    all_until_rules,
+    arm_until,
     change_dark,
-    change_until,
     check_ids,
     clear_dark_if,
     clear_until_if,
     controllers,
     dark,
+    drop_until,
     guest_deadline,
     log_command,
     logger,
     names,
-    new_rule,
     pattern_from_spec,
     record_play,
+    rule_live,
     state,
     until_rules,
 )
@@ -207,13 +209,8 @@ def set_until(ids, hhmm, *, admin: bool, now=None) -> dict | None:
     if not admin:
         at = min(at, guest_deadline(now))
     send.take()
-
-    # Per controller: a new time replaces that controller's old one (and only that one).
-    def arm(rules):
-        for cid in ids:
-            rules[cid] = new_rule(at, now, guest=not admin)
-
-    change_until(arm)
+    # Per controller: a fresh rule replaces that controller's old one (and only that one).
+    arm_until(ids, at, now, guest=not admin, keep_earlier=False)
     return {"at": at.isoformat(), "from": now.isoformat(), "guest": not admin, "ids": ids}
 
 
@@ -221,30 +218,21 @@ def _guest_keep_on(ids, now=None) -> None:
     """Not an admin turning lights on: each controller goes off by the guest deadline at the latest.
 
     Armed (persisted) before the write: after the command's permit, so a refused
-    command arms nothing. A controller already held to an earlier time keeps it.
-    Each controller is changed under the rules lock, so two guests' commands on
-    different controllers both keep their deadline.
+    command arms nothing, and the light goes on only once its rule is saved. A
+    controller held to an earlier time still to come keeps that time. Every
+    arming is a fresh rule with a new id (:func:`core.arm_until`): a due rule the
+    worker is turning off stays on its own id, so the worker's clear can't remove
+    the guest's new one. Each controller is changed under the rules lock, so two
+    guests' commands on different controllers both keep their deadline.
     """
     now = _local_now(now)
     deadline = guest_deadline(now)
     send.take()
-
-    def cap(rules):
-        for cid in ids:
-            cur = rules.get(cid)
-            if cur and dt.datetime.fromisoformat(cur["at"]) <= deadline:
-                continue
-            rules[cid] = new_rule(deadline, now, guest=True)
-
-    change_until(cap)
+    arm_until(ids, deadline, now, guest=True, keep_earlier=True)
 
 
 def _drop_until(ids) -> None:
-    def drop(rules):
-        for cid in ids:
-            rules.pop(cid, None)
-
-    change_until(drop)
+    drop_until(ids)
 
 
 def enforce_until(now=None, *, allowed=None) -> list[str]:
@@ -255,23 +243,24 @@ def enforce_until(now=None, *, allowed=None) -> list[str]:
     A rule is cleared only if it is still the one enforced: a command that armed a
     new time meanwhile keeps it (and that controller isn't turned off if it came first).
     """
-    rules = until_rules()
-    if not rules:
+    rules, retiring = all_until_rules()
+    if not rules and not retiring:
         return []
     now = _local_now(now)
-    due = [(cid, r.get("rule")) for cid, r in sorted(rules.items())
-           if dt.datetime.fromisoformat(r["at"]) <= now and (allowed is None or cid in allowed)]
+    due = [(cid, r.get("rule")) for cid, r in sorted(rules.items()) if dt.datetime.fromisoformat(r["at"]) <= now]
+    due += [(r["cid"], rid) for rid, r in sorted(retiring.items())]
+    due = [(cid, rid) for cid, rid in due if allowed is None or cid in allowed]
     done = []
     for cid, rule_id in due:
-        cur = until_rules().get(cid)
-        if cur is None or cur.get("rule") != rule_id:
+        if not rule_live(cid, rule_id):
             continue  # re-armed (or cleared) since: not ours to enforce
         try:
             send.write(lambda c, cid=cid: c.set_on_state(cid, False), invalidate=(f"state:{cid}",), cid=cid)
         except cloud.CloudError:
             logger.warning("Couldn't turn %s off at the time limit; will retry", cid)
             continue
-        done.append(cid)
+        if cid not in done:
+            done.append(cid)
         clear_until_if(cid, rule_id)
     if done:
         log_command("off", done, source="keep on until")

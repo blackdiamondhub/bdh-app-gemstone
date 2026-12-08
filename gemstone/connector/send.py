@@ -7,7 +7,11 @@ the reads and the cloud's write gap):
 
 1. the saved Gemstone account must still be the operation's;
 2. the first write calls ``ap.preflight(cmd)``, and a refusal stops it with
-   :class:`Refused`: nothing is sent;
+   :class:`Refused`: nothing is sent. The account is checked again after
+   preflight, right before the write (same permit, same send-by time); if it
+   changed meanwhile, nothing is sent. The permit was taken, so the S4 seam
+   allows no refusal any more: the attempt ends with no answer and the hub
+   reports it uncertain ("Not confirmed"), never a write through the new account;
 3. one permit is one vendor write. Only a schedule edit (one timer per
    light, ``writes=None``) sends more;
 4. the operation checks the send-by time at the write itself; past it,
@@ -72,6 +76,10 @@ class _Permit:
             if refused:
                 raise Refused(refused)
             self.passed = True
+            if write:
+                # The account may have changed while the hub answered: check it again right
+                # before the write (no new permit, no new deadline). AccountChanged: nothing is sent.
+                self._account()
         elif write and self.writes is not None and self.sent >= self.writes:
             raise TooManyWrites("one vendor write per command")
         if write:

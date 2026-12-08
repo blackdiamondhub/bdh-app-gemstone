@@ -246,14 +246,57 @@ test('resultPill: the agreed words, and never a reason code', () => {
   assert.equal(core.PILL_MS.busy, undefined);
 });
 
-test('resultPhase: seen only when every light was seen; maybe-changed beats not sent', () => {
+test('resultPhase: the worst outcome, red over amber over green', () => {
   assert.equal(core.resultPhase([{ ok: true }, { ok: true }]), 'seen');
   assert.equal(core.resultPhase([{ ok: true }, { ok: false, unconfirmed: true }]), 'unconfirmed');
-  assert.equal(core.resultPhase([{ ok: false, unconfirmed: true }, { ok: false }]), 'unconfirmed');
+  assert.equal(core.resultPhase([{ ok: false, unconfirmed: true }, { ok: false }]), 'notsent');
+  assert.equal(core.resultPhase([{ ok: false }, { ok: false, unconfirmed: true }, { ok: true }]), 'notsent');
   assert.equal(core.resultPhase([{ ok: true }, { ok: false }]), 'notsent');
   assert.equal(core.resultPhase([]), 'notsent');
   assert.equal(core.pendingPhase('accepted'), 'accepted');
   assert.equal(core.pendingPhase('dispatched'), 'dispatched');
+});
+
+test('resultFor: partial results name which lights did what, in the agreed words', () => {
+  const H = (o) => Object.assign({ name: 'House' }, o), T = (o) => Object.assign({ name: 'Hot Tub' }, o);
+  const seen = { ok: true, state: 'observed' }, unk = { ok: false, unconfirmed: true }, bad = { ok: false };
+  // Every light the same: the plain pill.
+  assert.deepEqual(core.resultFor([H(seen), T(seen)], 'Lights off'), { pill: 'Lights off', line: '', tone: 'ok' });
+  assert.deepEqual(core.resultFor([H(unk), T(unk)]), core.resultPill('unconfirmed'));
+  assert.deepEqual(core.resultFor([H(bad), T(bad)]), core.resultPill('notsent'));
+  assert.deepEqual(core.resultFor([H(bad)]), core.resultPill('notsent'));
+  // Some lights weren't sent: red, and which.
+  assert.deepEqual(core.resultFor([H(seen), T(bad)]),
+    { pill: 'Not sent', line: 'Changed on House. Couldn\u2019t send to Hot Tub. Try again.', tone: 'err' });
+  // Some weren't confirmed: amber, and which.
+  assert.deepEqual(core.resultFor([H(seen), T(unk)]),
+    { pill: 'Not confirmed', line: 'Changed on House. Hot Tub may not have changed.', tone: 'warn' });
+  // Both kinds: red wins, the line says both.
+  assert.deepEqual(core.resultFor([H(unk), T(bad)]),
+    { pill: 'Not sent', line: 'House may not have changed. Couldn\u2019t send to Hot Tub. Try again.', tone: 'err' });
+  const three = [H(seen), T(seen), { name: 'Garage', ok: false }];
+  assert.equal(core.resultFor(three).line, 'Changed on House and Hot Tub. Couldn\u2019t send to Garage. Try again.');
+  for (const r of [core.resultFor([H(seen), T(bad)]), core.resultFor([H(unk), T(bad)])]) {
+    assert.ok(!/_/.test(r.pill + r.line), 'no reason codes on screen');
+    assert.ok(!/\+/.test(r.line), 'and, not +');
+  }
+});
+
+test('statusLine: the hero never says a pattern plays on a light showing another one', () => {
+  const L = (name, on, pid) => ({ name, state: { on, pattern: pid ? { id: pid, name: pid === 'w' ? 'Warm white' : 'Blue' } : null } });
+  assert.equal(core.statusLine([L('House', true, 'w'), L('Hot Tub', true, 'w')]), 'Playing on House and Hot Tub');
+  assert.equal(core.statusLine([L('House', true, 'w'), L('Hot Tub', true, 'b')]), 'Warm white on House \u00b7 Blue on Hot Tub');
+  assert.equal(core.statusLine([L('House', true, 'w'), L('Hot Tub', false, 'b')]), 'Playing on House \u00b7 Hot Tub off');
+  assert.equal(core.statusLine([L('House', false, 'w'), L('Hot Tub', false, 'b')]), 'Off \u00b7 House and Hot Tub');
+  assert.equal(core.statusLine([]), '');
+  // The big line agrees: one pattern only when every lit light plays it, never "off" while one is on.
+  assert.equal(core.heroName([L('House', true, 'w'), L('Hot Tub', true, 'w')]), 'Warm white');
+  assert.equal(core.heroName([L('House', true, 'w'), L('Hot Tub', true, 'b')]), 'Lights on');
+  assert.equal(core.heroName([L('House', false, 'w'), L('Hot Tub', true, 'b')]), 'Blue');
+  assert.equal(core.heroName([L('House', false, 'w'), L('Hot Tub', false, 'b')]), 'Lights off');
+  // Whatever the mix, every light that's on is named next to its own pattern or under one shared one.
+  const mix = [L('House', true, 'w'), L('Hot Tub', true, 'b'), L('Garage', true, 'w'), L('Deck', false, 'b')];
+  assert.equal(core.statusLine(mix), 'Warm white on House and Garage \u00b7 Blue on Hot Tub \u00b7 Deck off');
 });
 
 test('command reports each pending state on the way to the final one', async () => {
@@ -277,9 +320,11 @@ test('the page: the hero shows only what was seen; the switch and slider stay wh
   // Play and on/off say it in the pill, not a toast.
   assert.ok(!/toast\(\[('Playing '|on \? 'Turning on ')/.test(js));
   const send = js.slice(js.indexOf('async function sendWant'), js.indexOf('async function play('));
-  // The lights' state changes only once the hub saw it.
-  assert.match(send, /if \(phase === 'seen'\) \{\s*list\.forEach\(\(c\) => \{ c\.state =/);
+  // A light's state changes only once the hub saw that light change (and only that light's).
+  assert.match(send, /const seenIds = new Set\(res\.results\.filter\(\(x\) => x\.state === 'observed'\)/);
+  assert.match(send, /if \(seenIds\.has\(String\(c\.id\)\)\) c\.state =/);
   assert.equal((send.match(/c\.state =/g) || []).length, 1);
+  assert.match(send, /Core\.resultFor\(res\.results,/);
   // The hero reads the seen state; the switch reads the wanted one.
   const hero = js.slice(js.indexOf('function shown('), js.indexOf('const playPattern'));
   assert.ok(!/wantOf|W\b/.test(hero), 'the hero never shows the wanted state');

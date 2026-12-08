@@ -36,4 +36,13 @@
   state once seen, or "Not confirmed" (amber) / "Not sent" (red). The switch and pattern stay
   where you put them with a spinner; the hero changes only when the lights are seen to change.
 - A change to several lights is sent to all of them first, then confirmed in parallel.
-- Requires bdh-sdk 0.66.0b2 or later.
+- A guest turning lights on always arms a fresh off-time rule, saved before the lights go on;
+  an off that is already due keeps its own rule until it has run, so it can't clear the new one.
+- The saved account is checked once more after the hub's permit and before the write; if it
+  changed, nothing is written and the hub settles the command from readings ("Not confirmed").
+- Partial results show the worst outcome (red over amber) and say which light did what:
+  "Changed on House. Couldn't send to Hot Tub. Try again." Only the lights seen to change take
+  the new state.
+- The hero names one pattern only when every lit light plays it; otherwise it says "Lights on"
+  and lists each light's pattern ("Warm white on House · Blue on Hot Tub").
+- Requires bdh-sdk 0.66.0b3 or later.

@@ -583,24 +583,48 @@ def _rules_account() -> str:
     return cloud.account_hash(cloud.credentials())
 
 
-def until_rules() -> dict:
-    """``{controller id: {"at", "from", "guest"}}``: "keep on until", per controller, for this account.
-
-    Stored as ``{"account", "lights"}``: rules armed under another account (the
-    settings changed since) are never enforced or shown.
-    """
+def _until_store() -> tuple[dict, dict]:
+    """This account's ``(active rules by controller, retiring rules by rule id)``."""
     drop_legacy_rules()
     v = app_state(APP).get("until")
     if not isinstance(v, dict) or not isinstance(v.get("lights"), dict) or v.get("account") != _rules_account():
-        return {}
-    return {str(k): dict(r) for k, r in v["lights"].items() if isinstance(r, dict) and r.get("at")}
+        return {}, {}
+    lights = {str(k): dict(r) for k, r in v["lights"].items() if isinstance(r, dict) and r.get("at")}
+    old = v.get("retiring") if isinstance(v.get("retiring"), dict) else {}
+    retiring = {str(k): dict(r) for k, r in old.items() if isinstance(r, dict) and r.get("at") and r.get("cid")}
+    return lights, retiring
 
 
-def save_until(lights: dict) -> None:
-    """Replace this account's rules (callers hold :data:`rules_lock`; see :func:`change_until`)."""
+def until_rules() -> dict:
+    """``{controller id: {"at", "from", "guest", "rule"}}``: "keep on until", per controller, for this account.
+
+    Stored as ``{"account", "lights", "retiring"}``: rules armed under another
+    account (the settings changed since) are never enforced or shown.
+    """
+    return _until_store()[0]
+
+
+def all_until_rules() -> tuple[dict, dict]:
+    """``(until_rules(), retiring_rules())`` read together, in one read."""
+    return _until_store()
+
+
+def retiring_rules() -> dict:
+    """``{rule id: {"cid", "at", ...}}``: due rules a guest's new rule replaced, kept on their own id
+    until the worker has turned their light off (see :func:`arm_until`)."""
+    return _until_store()[1]
+
+
+def save_until(lights: dict, retiring: dict | None = None) -> None:
+    """Replace this account's rules (callers hold :data:`rules_lock`; see :func:`change_until`).
+
+    ``retiring`` None keeps the saved retiring rules.
+    """
     store = app_state(APP)
-    if lights:
-        store.set("until", {"account": _rules_account(), "lights": lights})
+    if retiring is None:
+        retiring = _until_store()[1]
+    if lights or retiring:
+        store.set("until", {"account": _rules_account(), "lights": lights, "retiring": retiring})
     else:
         store.delete("until")
 
@@ -626,15 +650,67 @@ def change_until(fn) -> dict:
         return rules
 
 
-def clear_until_if(cid: str, rule_id) -> bool:
-    """Drop ``cid``'s rule only if it is still rule ``rule_id`` (the one the worker enforced)."""
+def arm_until(cids, at, now, *, guest: bool, keep_earlier: bool) -> dict:
+    """Give each of ``cids`` a fresh rule (a new id) for ``at``, atomically; this account's rules.
+
+    Arming never keeps an old rule's id, so a worker that is turning the old rule's
+    light off can't clear the new rule when it finishes. ``keep_earlier``: a time
+    still to come that is earlier than ``at`` is kept (as the fresh rule's time).
+    For a guest, a rule already due isn't dropped: it moves to the retiring rules on
+    its own id, and the worker still turns that light off and clears only it. The
+    guest's light then goes on under the fresh rule, with its own deadline.
+    """
     with rules_lock:
-        rules = until_rules()
-        cur = rules.get(cid)
-        if cur is None or cur.get("rule") != rule_id:
+        rules, retiring = _until_store()
+        for cid in cids:
+            cid = str(cid)
+            cur = rules.get(cid)
+            when = at
+            if cur:
+                cur_at = dt.datetime.fromisoformat(cur["at"])
+                if cur_at <= now:
+                    if guest:
+                        retiring[cur.get("rule") or uuid.uuid4().hex] = dict(cur, cid=cid)
+                elif keep_earlier and cur_at <= at:
+                    when = cur_at
+            rules[cid] = new_rule(when, now, guest=guest)
+        save_until(rules, retiring)
+        return rules
+
+
+def drop_until(cids) -> None:
+    """Drop every rule (active and retiring) for ``cids``: they were turned off, or an admin cleared them."""
+    cids = {str(c) for c in cids}
+    with rules_lock:
+        rules, retiring = _until_store()
+        left = {k: r for k, r in rules.items() if k not in cids}
+        kept = {k: r for k, r in retiring.items() if r["cid"] not in cids}
+        if left != rules or kept != retiring:
+            save_until(left, kept)
+
+
+def rule_live(cid: str, rule_id) -> bool:
+    """Whether ``rule_id`` is still ``cid``'s active rule or one of its retiring ones."""
+    rules, retiring = _until_store()
+    cur = rules.get(str(cid))
+    if cur is not None and cur.get("rule") == rule_id:
+        return True
+    old = retiring.get(str(rule_id))
+    return old is not None and old["cid"] == str(cid)
+
+
+def clear_until_if(cid: str, rule_id) -> bool:
+    """Drop rule ``rule_id`` of ``cid`` only if it is still there (the one the worker enforced)."""
+    with rules_lock:
+        rules, retiring = _until_store()
+        cur = rules.get(str(cid))
+        if cur is not None and cur.get("rule") == rule_id:
+            del rules[str(cid)]
+        elif str(rule_id) in retiring and retiring[str(rule_id)]["cid"] == str(cid):
+            del retiring[str(rule_id)]
+        else:
             return False
-        del rules[cid]
-        save_until(rules)
+        save_until(rules, retiring)
         return True
 
 
