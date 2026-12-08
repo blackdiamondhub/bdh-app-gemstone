@@ -1,4 +1,4 @@
-"""``execute(appliance, cmd)`` (via ``connector.execute``): one hub command attempt on one controller.
+"""``execute(appliance, cmd)`` (``PluginSpec.connector``): one hub command attempt on one controller.
 
 This is the only way a person changes the lights. Every command:
 
@@ -118,7 +118,7 @@ def _run(cid, cmd, admin):
     if control == "brightness_pct":
         if type(value) is not int or not 1 <= value <= 100:
             raise _Refuse("invalid_value", "Brightness is 1 to 100 %.")
-        return apply.brightness([cid], value)
+        return apply.brightness([cid], value, admin=admin)
     if control == "gemstone_play":
         value = _obj(value)
         if value.get("pattern"):

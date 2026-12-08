@@ -415,19 +415,19 @@ class ServiceTests(Fresh, TestCase):
         self.assertIn(f"p{service.PLAYS_KEEP + 4}", got)
 
     def test_brightness_replays_current_pattern(self):
-        out = service.brightness(["house", "tub"], 50)
+        out = service.brightness(["house", "tub"], 50, admin=True)
         self.assertEqual(out["brightness"], 128)
         self.assertEqual(self.fake.states["house"]["pattern"]["brightness"], 128)
         self.assertEqual(out["changed"], ["house"])
 
     def test_brightness_never_turns_lights_on(self):
         """The slider replayed the pattern on every selected light, turning on ones that were off."""
-        service.brightness(["house", "tub"], 30)
+        service.brightness(["house", "tub"], 30, admin=True)
         self.assertFalse(self.fake.states["tub"]["onState"])
         self.assertEqual([a[0] for a in self.fake.ops("play")], ["house"])
         self.fake.states["house"]["onState"] = False
         cloud.forget("state:")
-        self.assertEqual(service.brightness(["house", "tub"], 60)["changed"], [])
+        self.assertEqual(service.brightness(["house", "tub"], 60, admin=True)["changed"], [])
         self.assertEqual(len(self.fake.ops("play")), 1)
 
     def test_colour_round_trip(self):
@@ -672,14 +672,14 @@ class AutopilotBackstopTests(Fresh, TestCase):
         sends = {
             "play": lambda: service.play(["house"], {"kind": "solid", "color": "#00ff00"}, admin=True),
             "live": lambda: service.live(["house"], {"colors": ["#ff0000"], "animation": "starry"}, admin=True),
-            "brightness": lambda: service.brightness(["house"], 40),
+            "brightness": lambda: service.brightness(["house"], 40, admin=True),
             "power": lambda: service.power(["house"], True, admin=True),
             "guest power": lambda: service.power(["house"], True, admin=False, now=self.local(19)),
         }
         for day, (name, send) in enumerate(sends.items()):
             with self.subTest(name):
                 self.turn_on("house")
-                service._drop_until(["house"])
+                service.set_until(["house"], "", admin=True)
                 send()
                 cloud.forget("state:")
                 night = self.local(21, 10) + dt.timedelta(days=day)
@@ -759,7 +759,7 @@ class ActivityTests(Fresh, TestCase):
             core.actor.reset(tok)
         tok = core.actor.set("admin")
         try:
-            service.brightness(["house"], 40)
+            service.brightness(["house"], 40, admin=True)
         finally:
             core.actor.reset(tok)
         got = [(e["action"], e["ids"], e.get("by")) for e in service.activity()]
@@ -769,7 +769,7 @@ class ActivityTests(Fresh, TestCase):
 
     def test_repeats_merge(self):
         for pct in (20, 30, 40):
-            service.brightness(["house"], pct)
+            service.brightness(["house"], pct, admin=True)
         log = service.activity()
         self.assertEqual(len(log), 1)
         self.assertEqual((log[0]["n"], log[0]["level"]), (3, 40))

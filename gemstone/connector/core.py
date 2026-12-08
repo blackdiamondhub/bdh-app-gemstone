@@ -633,6 +633,30 @@ def save_until(lights: dict, retiring: dict | None = None) -> None:
 #: so two commands (or a command and the worker) never lose each other's change.
 rules_lock = threading.RLock()
 
+_controller_locks_guard = threading.Lock()
+_controller_locks: dict[str, threading.RLock] = {}
+
+
+def controller_lock(cid) -> threading.RLock:
+    """The one lock for controller ``cid``'s state transitions.
+
+    Every change to a controller runs under it: the vendor write together with
+    the rule it arms or clears (power, play, preview, undo, brightness, "keep on
+    until", timers, and the worker's off writes). So a guest's light never goes
+    on between another transition's write and its rule change. Taken one
+    controller at a time, before :data:`rules_lock` and the cloud's write lock,
+    never the other way round.
+    """
+    with _controller_locks_guard:
+        return _controller_locks.setdefault(str(cid), threading.RLock())
+
+
+def rules_for(cid) -> list:
+    """The ids of ``cid``'s rules now, active and retiring (a cleanup clears only these)."""
+    rules, retiring = _until_store()
+    out = [rules[str(cid)].get("rule")] if str(cid) in rules else []
+    return out + [rid for rid, r in retiring.items() if r["cid"] == str(cid)]
+
 
 def new_rule(at, now, *, guest: bool) -> dict:
     """One controller's "keep on until": its own id, so the worker clears only the rule it enforced."""
@@ -676,17 +700,6 @@ def arm_until(cids, at, now, *, guest: bool, keep_earlier: bool) -> dict:
             rules[cid] = new_rule(when, now, guest=guest)
         save_until(rules, retiring)
         return rules
-
-
-def drop_until(cids) -> None:
-    """Drop every rule (active and retiring) for ``cids``: they were turned off, or an admin cleared them."""
-    cids = {str(c) for c in cids}
-    with rules_lock:
-        rules, retiring = _until_store()
-        left = {k: r for k, r in rules.items() if k not in cids}
-        kept = {k: r for k, r in retiring.items() if r["cid"] not in cids}
-        if left != rules or kept != retiring:
-            save_until(left, kept)
 
 
 def rule_live(cid: str, rule_id) -> bool:

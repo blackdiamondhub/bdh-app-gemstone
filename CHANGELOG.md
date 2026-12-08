@@ -38,6 +38,11 @@
 - A change to several lights is sent to all of them first, then confirmed in parallel.
 - A guest turning lights on always arms a fresh off-time rule, saved before the lights go on;
   an off that is already due keeps its own rule until it has run, so it can't clear the new one.
+- Each light has one lock: every change to it (power, play, preview, undo, brightness, "keep on
+  until", schedule timers and the off-time worker) sends its write and arms or clears its rule
+  under it. An off clears only the rules it saw, so it can't erase a newer guest off-time.
+- Brightness reads whether the light is on, fresh, under that lock: it never turns an off light
+  on. A guest's brightness change keeps the light under the guest off-time.
 - The saved account is checked once more after the hub's permit and before the write; if it
   changed, nothing is written and the hub settles the command from readings ("Not confirmed").
 - Partial results show the worst outcome (red over amber) and say which light did what:

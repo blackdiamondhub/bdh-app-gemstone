@@ -12,7 +12,7 @@ import uuid
 
 from bdh_sdk.storage import app_state
 
-from . import cloud, send
+from . import cloud, core, send
 from .core import (
     APP,
     TIMER_WAIT,
@@ -122,7 +122,8 @@ def _create(hg: str, cid: str, tid: str, s: dict, td) -> None:
                                   end_date=td.end_date, on_offset_minutes=td.on_offset_minutes,
                                   timer_id=tid)
         await _settled(hg, tid)(client)
-    send.write(go, invalidate=("timers",), cid=cid, label=cid)
+    with core.controller_lock(cid):
+        send.write(go, invalidate=("timers",), cid=cid, label=cid)
 
 
 def _update(hg: str, cid: str, timer, s: dict, td) -> None:
@@ -140,21 +141,24 @@ def _update(hg: str, cid: str, timer, s: dict, td) -> None:
         await client.update_timer(Timer(id=timer.id, name=s["name"], homegroup_id=hg, assignee_id=cid,
                                         enabled=True, timer_data=td, pattern=s["pattern"]))
         await _settled(hg, timer.id, landed)(client)
-    send.write(go, invalidate=("timers",), cid=cid, label=cid)
+    with core.controller_lock(cid):
+        send.write(go, invalidate=("timers",), cid=cid, label=cid)
 
 
 def _enable(hg: str, cid: str, tid: str, enabled: bool) -> None:
     async def go(client):
         await client.set_timer_enabled(cid, tid, enabled)
         await _settled(hg, tid, lambda t: t.enabled == enabled)(client)
-    send.write(go, invalidate=("timers",), cid=cid, label=cid)
+    with core.controller_lock(cid):
+        send.write(go, invalidate=("timers",), cid=cid, label=cid)
 
 
 def _delete(hg: str, cid: str, tid: str) -> None:
     async def go(client):
         await client.delete_timer(cid, tid)
         await client.wait_for_timer(hg, tid, present=False, timeout=TIMER_WAIT)
-    send.write(go, invalidate=("timers",), cid=cid, label=cid)
+    with core.controller_lock(cid):
+        send.write(go, invalidate=("timers",), cid=cid, label=cid)
 
 
 class PartlyDone(Exception):

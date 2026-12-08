@@ -7,9 +7,11 @@ test (``ExecuteHarness`` is strict).
 """
 
 import ast
+import contextlib
 import datetime as dt
 import itertools
 import pathlib
+import random
 import threading
 from unittest.mock import patch
 
@@ -423,7 +425,7 @@ class GuestCapTests(ConnectorCase):
         for name, go in self.paths(spec).items():
             for case in ("none", "mixed"):
                 with self.subTest(path=name, rules=case):
-                    apply._drop_until(["house", "tub"])
+                    apply.set_until(["house", "tub"], "", admin=True)
                     if case == "mixed":
                         apply.set_until(["house"], "21:00", admin=True, now=self.local(19))
                         apply.set_until(["tub"], "23:30", admin=True, now=self.local(19))
@@ -835,7 +837,6 @@ class GuestRuleRaceTests(ConnectorCase):
         self.assertTrue(all(r["guest"] and r["rule"] for r in rules.values()))
 
     def test_negative_control_without_the_lock_one_deadline_is_lost(self):
-        import contextlib
         self.racing_reads()
         with patch.object(core, "rules_lock", contextlib.nullcontext()):
             self.two_guests()
@@ -893,7 +894,11 @@ class GuestRuleRaceTests(ConnectorCase):
             yield tuple(out)
 
     def interleave(self, order, arm=None):
-        """Run the worker's enforce_until and a guest's power-on in ``order``; the light ends on?"""
+        """Run the worker's enforce_until and a guest's power-on in ``order``; the light ends on?
+
+        The controller lock is out of the way here (it would serialise these steps): this checks
+        the rule tokens on their own. :class:`ControllerLockTests` checks the lock.
+        """
         now = self.local(20, 1)
         with cloud.operation():
             apply.set_until(["house"], "20:00", admin=True, now=self.local(19))  # due at ``now``
@@ -933,6 +938,7 @@ class GuestRuleRaceTests(ConnectorCase):
                    patch.object(apply, "rule_live", step("live", core.rule_live)),
                    patch.object(apply, "clear_until_if", step("clear", core.clear_until_if)),
                    patch.object(apply, "arm_until", step("arm", arm or core.arm_until)),
+                   patch.object(apply, "controller_lock", lambda cid: contextlib.nullcontext()),
                    patch.object(apply.send, "write", write)]
         errors = []
 
@@ -1036,6 +1042,325 @@ class GuestRuleRaceTests(ConnectorCase):
         self.assertEqual(core.dark()["ids"], ["house", "tub"])
 
 
+class _Schedule:
+    """Actors in threads, one moving at a time: at each yield point a seeded RNG picks who goes next.
+
+    The controller lock is the schedule's own (:meth:`lock`): an actor waiting for it is parked,
+    not blocked, so every interleaving the lock allows can come up and none it forbids.
+    ``exclusive=False`` makes it a lock in name only (the negative control).
+    """
+
+    def __init__(self, seed, check, *, exclusive=True):
+        self.rng = random.Random(seed)
+        self.check, self.exclusive = check, exclusive
+        self.cv = threading.Condition()
+        self.parked, self.done, self.errors = {}, set(), []
+        self.go = self.running = None
+        self.owner, self.depth = None, 0
+        self.steps = 0
+
+    def point(self, label, wants_lock=False):
+        me = threading.current_thread().name
+        with self.cv:
+            self.parked[me] = wants_lock
+            self.running = None
+            self.cv.notify_all()
+            if not self.cv.wait_for(lambda: self.go == me, timeout=20):
+                raise AssertionError(f"{me} never resumed at {label}")
+            self.go = None
+            del self.parked[me]
+            if wants_lock and self.exclusive:
+                self.owner = me
+                self.depth += 1
+
+    @contextlib.contextmanager
+    def lock(self, cid):
+        me = threading.current_thread().name
+        if self.exclusive and self.owner == me:
+            self.depth += 1  # re-entered by the holder: no yield
+        else:
+            self.point("lock", wants_lock=True)
+        try:
+            yield
+        finally:
+            if self.exclusive:
+                self.depth -= 1
+                if self.depth == 0:
+                    self.owner = None
+
+    def actor(self, name, fn):
+        def run():
+            try:
+                self.point("start")
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                self.errors.append((name, exc))
+            finally:
+                with self.cv:
+                    self.done.add(name)
+                    self.running = None
+                    self.cv.notify_all()
+        return threading.Thread(target=run, name=name)
+
+    def run(self, actors):
+        threads = [self.actor(name, fn) for name, fn in actors]
+        names = {t.name for t in threads}
+        for t in threads:
+            t.start()
+        while True:
+            with self.cv:
+                if not self.cv.wait_for(lambda: self.running is None and len(self.parked) + len(self.done) == len(names),
+                                        timeout=20):
+                    raise AssertionError("an actor neither parked nor finished")
+                if self.done == names:
+                    break
+                self.check()
+                ready = sorted(n for n, wants in self.parked.items()
+                               if not (wants and self.exclusive and self.owner not in (None, n)))
+                if not ready:
+                    raise AssertionError("deadlock")
+                self.steps += 1
+                self.go = self.running = self.rng.choice(ready)
+                self.cv.notify_all()
+        for t in threads:
+            t.join(5)
+        self.check()
+
+
+class ControllerLockTests(ConnectorCase):
+    """Every transition of one controller runs under its lock; a guest's light always has a deadline.
+
+    Random mixes of guest and admin power, play, preview, undo, brightness and "keep on until",
+    with the cap worker firing, on one controller (the House), a few hundred seeds. After every
+    step: if the light is on because of a guest, a rule of its own turns it off by that guest's
+    deadline; and a brightness change never turned an off light on.
+    """
+
+    SEEDS = 300
+    SPEC = {"colors": ["#ff0000"], "animation": "chase", "name": "Mine"}
+
+    def setUp(self):
+        super().setUp()
+        self.ctx = threading.local()
+        self.because, self.violations = "admin", []
+        self.writing = ("admin", "", None)
+        fake = self.fake
+        real_on, real_play = fake.set_on_state, fake.play_pattern
+
+        def who():
+            # The fake runs on the cloud's loop thread: who is writing is what the write wrapper saw.
+            role, _, deadline = self.writing
+            return ("guest", deadline) if role == "guest" else role
+
+        async def set_on_state(cid, on):
+            out = await real_on(cid, on)
+            if cid == "house":
+                self.because = who() if on else None
+            return out
+
+        async def play_pattern(cid, pattern):
+            was_on = fake.states[cid]["onState"]
+            out = await real_play(cid, pattern)
+            if cid == "house":
+                if self.writing[1] == "brightness" and not was_on:
+                    self.violations.append("brightness turned the light on")
+                self.because = who()
+            return out
+
+        fake.set_on_state, fake.play_pattern = set_on_state, play_pattern
+
+    # -- the invariant, read straight from the store and the fake cloud
+
+    def rules_now(self):
+        v = app_state("gemstone").get("until") or {}
+        out = []
+        if isinstance(v.get("lights"), dict) and "house" in v["lights"]:
+            out.append(v["lights"]["house"])
+        out += [r for r in (v.get("retiring") or {}).values() if r.get("cid") == "house"]
+        return out
+
+    def check(self):
+        if not self.fake.states["house"]["onState"] or not isinstance(self.because, tuple):
+            return
+        deadline = self.because[1]
+        if not any(dt.datetime.fromisoformat(r["at"]) <= deadline for r in self.rules_now()):
+            self.violations.append(f"on because of a guest with no rule by {deadline:%H:%M}")
+
+    # -- the actors
+
+    def pick(self, rng, role, undo):
+        """One random operation for ``role`` (a guest, an admin or the worker)."""
+        now = self.local(rng.choice((19, 21, 23)), rng.choice((0, 30)))
+        if role == "worker":
+            return "enforce", lambda: apply.enforce_until(self.local(rng.choice((20, 22, 23)), 59))
+        admin = role == "admin"
+        choices = {
+            "on": lambda: apply.power(["house"], True, admin=admin, now=now),
+            "off": lambda: apply.power(["house"], False, admin=admin, now=now),
+            "play": lambda: undo.append(apply.play(["house"], {"id": "p-ours"}, admin=admin, now=now)["undo"]),
+            "preview": lambda: undo.append(apply.live(["house"], self.SPEC, admin=admin, start=True, now=now)["undo"]),
+            "undo": lambda: apply.undo(undo.pop(), admin=admin, now=now) if undo else None,
+            "brightness": lambda: apply.brightness(["house"], rng.randint(1, 100), admin=admin, now=now),
+            "until": lambda: apply.set_until(["house"], rng.choice(("20:00", "22:30", "23:45")), admin=admin, now=now),
+        }
+        name = rng.choice(sorted(choices))
+        fn = choices[name]
+        if name == "until":
+            def fn(fn=fn):  # "keep on until" sets how long the light stays on: an admin's, or a guest's now
+                fn()
+                if self.fake.states["house"]["onState"]:
+                    if admin:
+                        self.because = "admin"
+                    elif isinstance(self.because, tuple):
+                        self.because = ("guest", apply.guest_deadline(now))
+        return name, fn, now
+
+    def actor(self, seed, role):
+        rng, undo = random.Random(seed), []
+
+        def run():
+            for _ in range(rng.randint(2, 4)):
+                picked = self.pick(rng, role, undo)
+                name, fn = picked[0], picked[1]
+                self.ctx.role, self.ctx.op = role, name
+                if len(picked) == 3:
+                    self.ctx.deadline = apply.guest_deadline(picked[2])
+                with cloud.operation():
+                    try:
+                        fn()
+                    except (core.Invalid, core.Forbidden):
+                        pass  # nothing to undo, a guest clearing a limit: refused, nothing changed
+        return run
+
+    def one(self, seed, *, exclusive=True, patches=()):
+        app_state("gemstone").delete("until")
+        self.fake.states["house"]["onState"] = True
+        self.because, self.violations = "admin", []
+        cloud.forget()
+        sched = _Schedule(seed, self.check, exclusive=exclusive)
+        real_write, real_state, real_rules = send.write, core.state, core.all_until_rules
+
+        def write(fn, **kw):
+            sched.point("write")
+            ctx = self.ctx
+            self.writing = (ctx.role, ctx.op, getattr(ctx, "deadline", None))
+            out = real_write(fn, **kw)
+            sched.point("written")  # the vendor's reply: others may run before the writer goes on
+            return out
+
+        def state(cid):
+            sched.point("state")
+            return real_state(cid)
+
+        def all_until_rules():
+            sched.point("rules")
+            return real_rules()
+
+        with patch.object(apply.send, "write", write), patch.object(apply, "state", state), \
+                patch.object(apply, "all_until_rules", all_until_rules), \
+                patch.object(apply, "controller_lock", sched.lock), contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            sched.run([("G", self.actor(seed * 7 + 1, "guest")), ("A", self.actor(seed * 7 + 2, "admin")),
+                       ("W", self.actor(seed * 7 + 3, "worker"))])
+        self.assertEqual(sched.errors, [], seed)
+        if isinstance(self.because, tuple) and self.fake.states["house"]["onState"]:
+            with cloud.operation():  # and the worker really does turn it off by then
+                apply.enforce_until(self.because[1])
+            if self.fake.states["house"]["onState"]:
+                self.violations.append("the worker left a guest's light on past its deadline")
+        return self.violations, sched.steps
+
+    def test_a_guest_lit_light_always_has_its_deadline_in_every_seed(self):
+        steps = 0
+        for seed in range(self.SEEDS):
+            violations, n = self.one(seed)
+            self.assertEqual(violations, [], f"seed {seed}")
+            steps += n
+        self.assertGreater(steps, self.SEEDS * 5)  # the actors really interleaved
+
+    def test_negative_control_without_the_lock_brightness_turns_an_off_light_on(self):
+        bad = [seed for seed in range(self.SEEDS) if "brightness turned the light on" in self.one(seed, exclusive=False)[0]]
+        self.assertTrue(bad)
+
+    def test_negative_control_an_off_that_clears_every_rule_loses_a_guest_deadline(self):
+        def old_off(cid, *, clear):
+            # The 0a76352 off: the write, then every rule dropped, outside the controller's lock.
+            send.write(lambda c: c.set_on_state(cid, False), invalidate=(f"state:{cid}",), cid=cid)
+            if clear:
+                with core.rules_lock:
+                    v = app_state("gemstone").get("until")
+                    if v:
+                        v["lights"].pop(cid, None)
+                        v["retiring"] = {k: r for k, r in (v.get("retiring") or {}).items() if r["cid"] != cid}
+                        app_state("gemstone").set("until", v)
+        bad = []
+        for seed in range(self.SEEDS):
+            violations, _ = self.one(seed, patches=[patch.object(apply, "_turn_off", old_off)])
+            if any("no rule" in v or "past its deadline" in v for v in violations):
+                bad.append(seed)
+        self.assertTrue(bad)
+
+    def test_brightness_on_a_light_that_is_off_never_writes(self):
+        self.fake.states["house"]["onState"] = False
+        with cloud.operation():
+            self.assertEqual(apply.brightness(["house"], 50, admin=False, now=self.local(19))["changed"], [])
+        self.assertEqual(self.fake.ops("play"), [])
+        self.assertEqual(core.until_rules(), {})
+
+    def test_brightness_reads_the_light_fresh_not_from_the_cache(self):
+        with cloud.operation():
+            core.state("house")  # cached: on
+        self.fake.states["house"]["onState"] = False  # turned off outside the hub
+        with cloud.operation():
+            self.assertEqual(apply.brightness(["house"], 50, admin=True)["changed"], [])
+        self.assertFalse(self.fake.states["house"]["onState"])
+
+    def test_a_guest_brightness_change_keeps_the_light_capped(self):
+        with cloud.operation():
+            apply.brightness(["house"], 50, admin=False, now=self.local(19))
+        rule = core.until_rules()["house"]
+        self.assertTrue(rule["guest"])
+        self.assertEqual(dt.datetime.fromisoformat(rule["at"]), apply.guest_deadline(self.local(19)))
+
+    def test_an_off_clears_only_the_rules_it_saw(self):
+        real = send.write
+
+        def write(fn, **kw):
+            out = real(fn, **kw)
+            # A rule armed after the off's look (only possible without the lock) must survive the cleanup.
+            core.change_until(lambda r: r.__setitem__("house", core.new_rule(self.local(22), self.local(19),
+                                                                                 guest=True)))
+            return out
+
+        with cloud.operation():
+            apply.set_until(["house"], "20:00", admin=True, now=self.local(19))
+            with patch.object(apply.send, "write", write):
+                apply.power(["house"], False, admin=True)
+        self.assertEqual(core.until_rules()["house"]["at"], self.local(22).isoformat())
+
+    def test_every_light_write_is_under_the_controller_lock(self):
+        held = []
+        real = send.write
+
+        def write(fn, *, cid=None, **kw):
+            held.append(core.controller_lock(cid)._is_owned())
+            return real(fn, cid=cid, **kw)
+
+        with patch.object(apply.send, "write", write), cloud.operation():
+            apply.set_until(["house"], "20:00", admin=True, now=self.local(19))
+            out = apply.live(["house"], self.SPEC, admin=False, start=True, now=self.local(19))
+            apply.undo(out["undo"], admin=False, now=self.local(19))
+            apply.play(["house"], {"id": "p-ours"}, admin=False, now=self.local(19))
+            apply.brightness(["house"], 30, admin=False, now=self.local(19))
+            apply.power(["house"], False, admin=False)
+            apply.power(["house"], True, admin=True)
+            apply.enforce_until(self.local(23, 59))
+            apply.set_dark(True, self.local(23), allowed={"house"})
+        self.assertGreaterEqual(len(held), 7)  # live, undo, play, brightness, off, on, dark
+        self.assertTrue(all(held), held)
+
+
 class SourceTests(TestCase):
     def calls(self, path):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -1110,6 +1435,55 @@ class SourceTests(TestCase):
         with self.assertRaises(RuntimeError):
             op.resolve({"tub"})
         self.assertEqual(op.creds, ("me@example.com", "pw"))
+
+    def light_writes(self, source):
+        """``(function, call)`` for each ``send.write`` and each write that can turn a light on."""
+        out = []
+        for fn in ast.walk(ast.parse(source)):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            for node in ast.walk(fn):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                f = node.func
+                if f.attr == "write" and isinstance(f.value, ast.Name) and f.value.id == "send":
+                    out.append((fn.name, "send.write"))
+                elif f.attr == "play_pattern" or (f.attr == "set_on_state" and not (
+                        len(node.args) == 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value is False)):
+                    out.append((fn.name, f.attr))
+        return out
+
+    def stray_light_writes(self, source):
+        tree = ast.parse(source)
+        lambdas_to_turn_on = {id(n) for call in ast.walk(tree) if isinstance(call, ast.Call)
+                              and isinstance(call.func, ast.Name) and call.func.id == "_turn_on"
+                              for arg in call.args[1:2] for n in ast.walk(arg)}
+        bad = []
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            for node in ast.walk(fn):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                f = node.func
+                if f.attr == "write" and isinstance(f.value, ast.Name) and f.value.id == "send":
+                    if fn.name not in ("_turn_on", "_turn_off"):
+                        bad.append(f"{fn.name}: send.write")
+                elif f.attr == "play_pattern" or (f.attr == "set_on_state" and not (
+                        len(node.args) == 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value is False)):
+                    if id(node) not in lambdas_to_turn_on and fn.name != "_turn_on":
+                        bad.append(f"{fn.name}: {f.attr}")
+        return bad
+
+    def test_every_light_write_goes_through_turn_on_or_turn_off(self):
+        """One door for a light: a write that can leave it on is ``_turn_on``'s (the guest cap, the lock)."""
+        source = (PACKAGE / "connector" / "apply.py").read_text()
+        self.assertEqual(self.stray_light_writes(source), [])
+        self.assertTrue(any(f == "_turn_on" for f, _ in self.light_writes(source)))
+
+    def test_negative_control_the_guard_flags_a_light_turned_on_around_turn_on(self):
+        side_door = "def brightness(c, cid):\n    send.write(lambda c: c.play_pattern(cid, p), cid=cid)\n"
+        self.assertEqual(self.stray_light_writes(side_door), ["brightness: send.write", "brightness: play_pattern"])
 
     def test_the_page_has_no_way_to_write_the_lights(self):
         from gemstone import views

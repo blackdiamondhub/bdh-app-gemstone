@@ -25,9 +25,9 @@ spec = PluginSpec(
     # voice can't send yet, so set_lights points to the tile.
     tools="gemstone.assistant.tools",
     run_tool="gemstone.assistant.run_tool",
-    # The connector half: the hub sends commands to gemstone.connector.execute; the worker
+    # The connector half: the hub sends commands to gemstone.connector.write.execute; the worker
     # proposes each controller, and only connected ones are reported or written to.
-    connector="gemstone.connector",
+    connector="gemstone.connector.write",
     appliance_types=("lights/1", "gemstone.lights/1"),
     extensions=(GEMSTONE_LIGHTS,),
     sources=("self",),
