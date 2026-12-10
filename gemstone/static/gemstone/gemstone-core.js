@@ -488,6 +488,13 @@
   // The words for a state the lights were seen in.
   const seenWords = (on, pattern) => (on ? 'Playing ' + ((pattern && pattern.name) || 'the lights') : 'Lights off');
 
+  // A schedule change Gemstone took but doesn't confirm (UX): when to look at the lights. ``t`` and
+  // ``now`` HH:MM; "tomorrow at" once that time has passed tonight (night order: after midnight is later).
+  const NO_SCHED_ACK = 'Gemstone doesn\'t confirm schedules. ';
+  function checkLightsAt(t, now, fmt) {
+    if (!t) return 'Check the lights.';
+    return 'Check the lights ' + (nightMin(now) >= nightMin(t) ? 'tomorrow ' : '') + 'at ' + fmt(t) + '.';
+  }
   // The guest-safe paused words (P1) when the hub's text is missing.
   const PAUSED_LINE = 'Control is paused for now. Try again later.';
   // The hero's state after a change Gemstone confirmed (it's final), until a later reading says
@@ -502,7 +509,7 @@
       c.state = Object.assign({}, st, { on: hd.on }, hd.pattern ? { pattern: hd.pattern } : {});
     });
   }
-  const api = { PILL, PILL_MS, SENT_TEXT, CONFIRMED_BY, PAUSED_LINE, applyHeld, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
+  const api = { PILL, PILL_MS, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, CONFIRMED_BY, PAUSED_LINE, applyHeld, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
     dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;

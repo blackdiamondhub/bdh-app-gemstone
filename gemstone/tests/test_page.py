@@ -12,6 +12,7 @@ import json
 import mimetypes
 import os
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock, skipUnless
 from urllib.parse import urlsplit
@@ -275,6 +276,41 @@ class TonightPageTests(ConnectorCase):
         self.assertEqual(page.evaluate(TOAST), "Sent. Check the lights to be sure.")
         self.assertIn("gemstone_autopilot", self.posts)
 
+    def _ap_fail(self, j_fn):
+        def rw(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            return j_fn(j) if rec.get("control") == "gemstone_autopilot" else j
+        self.rewrite = rw
+        page = self.open()
+        page.evaluate("() => { location.hash = '#plan'; }")
+        page.wait_for_selector("#ap-on", state="visible", timeout=20000)
+        on = page.get_attribute("#ap-on", "aria-pressed")
+        page.click("#ap-on")
+        self.wait(page, "() => !document.getElementById('gs-toast').hidden && "
+                        "/^Not/.test(document.getElementById('gs-toast-text').textContent)")
+        page.wait_for_timeout(300)
+        self.assertEqual(page.get_attribute("#ap-on", "aria-pressed"), on)  # put back
+        return page
+
+    HUB = types.MappingProxyType({"words": "HUBWORDS", "detail": "HUBDETAIL"})
+
+    def test_an_autopilot_save_the_hub_refused_says_not_saved_never_the_hubs_text(self):
+        for state in ("refused", "failed"):
+            with self.subTest(state=state):
+                page = self._ap_fail(lambda j, s=state: dict(j, state=s, reason="busy", final=True, text=dict(self.HUB)))
+                self.assertEqual(page.evaluate(TOAST), "Not savedTry again.")
+                self.assertEqual(page.evaluate("() => document.getElementById('gs-toast').className"), "g-toast err")
+
+    def test_a_paused_autopilot_save_says_not_saved_and_the_p1_words(self):
+        page = self._ap_fail(lambda j: dict(j, state="refused", reason="paused", final=True, text=dict(self.HUB)))
+        self.assertEqual(page.evaluate(TOAST), "Not savedControl is paused for maintenance.")
+        self.assertEqual(page.evaluate("() => document.getElementById('gs-toast').className"), "g-toast err")
+
+    def test_an_unconfirmed_autopilot_save_is_amber(self):
+        page = self._ap_fail(lambda j: dict(j, state="timed_out", final=True, text=dict(self.HUB)))
+        self.assertEqual(page.evaluate(TOAST), "Not confirmedThe plan may not have saved. Check it, then try again.")
+        self.assertEqual(page.evaluate("() => document.getElementById('gs-toast').className"), "g-toast warn")
+
     def test_undo_only_sent_never_says_the_house_is_back(self):
         page = self.open()
         page.evaluate("() => { location.hash = '#create'; }")
@@ -460,39 +496,181 @@ class TonightPageTests(ConnectorCase):
         rec = self.hub.commands.get(j["command_id"]) or {}
         return dict(j, state="confirmed", final=True) if rec.get("control") == "gemstone_tonight" else j
 
+    def _staged(self, control):
+        """Answers for ``control`` follow ``self.stage``: 'pending' = handed to Gemstone, still pending
+        (dispatched, not final); 'final' = the hub's final "Sent"; 'refuse' = a later refusal."""
+        self.stage = "pending"
+
+        def rw(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            if rec.get("control") != control:
+                return j
+            if self.stage == "refuse":
+                return dict(j, state="refused", reason="busy", final=True,
+                            text={"words": "HUBWORDS", "detail": "HUBDETAIL"})
+            return dict(j, state="dispatched", reason=None, final=self.stage == "final")
+        self.rewrite = rw
+
+    def _chip(self, page):
+        return page.evaluate("() => { const b = document.getElementById('t-sched'), r = b.getBoundingClientRect();"
+                             " return { a: document.getElementById('t-sched-a').textContent,"
+                             " b: document.getElementById('t-sched-b').textContent,"
+                             " busy: b.getAttribute('aria-busy'), w: Math.round(r.width), h: Math.round(r.height) }; }")
+
+    def _sel(self, page):
+        return page.eval_on_selector("#gs-pop select.g-sel", "s => ({ v: s.value, off: s.disabled })")
+
+    @staticmethod
+    def _label(page, value):
+        return page.eval_on_selector(f"#gs-pop select.g-sel option[value='{value}']",
+                                     "o => o.textContent.replace(' (after midnight)', '')")
+
     def test_a_schedule_change_claims_nothing_until_the_hub_answers(self):
         self.rewrite = self._confirm_tonight
         page = self.open()
         self._sched(page)
         to = self._other_off_time(page)
+        before, sel = self._chip(page), self._sel(page)
         self.hold = lambda body: body.get("control") == "gemstone_tonight"
         page.select_option("#gs-pop select.g-sel", to)
         self.pump_until(page, lambda: len(self.held) == 1)
         page.wait_for_timeout(500)
         self.assertIsNone(page.evaluate(TOAST))  # nothing said before the answer
-        self.assertEqual(page.get_attribute("#t-sched", "aria-busy"), "true")  # the chip spins
-        self.assertTrue(page.evaluate("() => document.querySelector('#gs-pop select.g-sel').disabled"))
+        during = self._chip(page)
+        # The chip and popover keep the schedule as it is, plus the spinner: not the request.
+        self.assertEqual((during["a"], during["b"], during["busy"]), (before["a"], before["b"], "true"))
+        self.assertEqual(self._sel(page), {"v": sel["v"], "off": True})
         self.release()
-        self.wait(page, "() => /Lights go off at/.test(document.getElementById('gs-toast-text').textContent)")
-        self.assertEqual(page.get_attribute("#t-sched", "aria-busy"), "false")
-        self.assertFalse(page.evaluate("() => document.querySelector('#gs-pop select.g-sel').disabled"))
+        self.wait(page, "() => /^Lights go off at/.test(document.getElementById('gs-toast-text').textContent)")
+        self.assertEqual(self._chip(page)["busy"], "false")
+        self.assertEqual(self._sel(page), {"v": to, "off": False})
+        # Done is one line, no "Confirmed by" (UX).
+        self.assertEqual(page.evaluate("() => document.querySelectorAll('#gs-toast-text .g-tline').length"), 0)
+        self.assertNotIn("Confirmed", page.evaluate(TOAST))
 
-    def test_a_schedule_change_gemstone_does_not_acknowledge_says_sent_not_the_new_time(self):
-        """Gemstone answers a schedule write with nothing to check, so the hub ends it Sent: the page says
-        Sent (and keeps the chosen time), never "Lights go off at ..."."""
-        self.close_on_poll = True
+    def test_the_spinner_never_resizes_the_chip_or_hides_its_label(self):
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                page = self.open(w, h)
+                before = self._chip(page)
+                self._sched(page)
+                self.hold = lambda body: body.get("control") == "gemstone_tonight"
+                page.select_option("#gs-pop select.g-sel", self._other_off_time(page))
+                self.pump_until(page, lambda: len(self.held) == 1)
+                page.wait_for_timeout(300)
+                during = self._chip(page)
+                self.assertEqual(during["busy"], "true")
+                self.assertEqual((during["w"], during["h"], during["a"]), (before["w"], before["h"], before["a"]))
+                self.assertGreaterEqual(during["h"], 48)
+                spin = page.evaluate("() => getComputedStyle(document.getElementById('t-sched'), '::after').animationName")
+                self.assertEqual(spin, "gs-spin")
+                self.release()
+
+    SENT_WALL = (r"^Sent \u00b7 {what}Gemstone doesn't confirm schedules\. "
+                 r"Check the lights (tomorrow )?at {at}\.$")
+
+    def test_an_off_time_gemstone_took_says_sent_stops_the_spinner_and_shows_it(self):
+        """Handed to Gemstone (dispatched, still pending): the spinner stops, the popover comes back, the
+        chip shows the new off time, framed by the neutral Sent toast (UX); never "Lights go off at" alone."""
+        import re
+        self._staged("gemstone_tonight")
         page = self.open()
         self._sched(page)
         to = self._other_off_time(page)
+        label = self._label(page, to)
+        before, sel = self._chip(page), self._sel(page)
+        self.hold = lambda body: body.get("control") == "gemstone_tonight"
+        page.select_option("#gs-pop select.g-sel", to)
+        self.pump_until(page, lambda: len(self.held) == 1)
+        page.wait_for_timeout(300)
+        self.assertEqual(self._chip(page)["a"], before["a"])  # not before it was sent
+        self.release()
+        self.wait(page, "() => !document.getElementById('gs-toast').hidden")
+        text = page.evaluate(TOAST)
+        self.assertRegex(text, self.SENT_WALL.format(what=re.escape("Lights go off at " + label), at=re.escape(label)))
+        self.assertEqual(page.evaluate("() => document.getElementById('gs-toast').className"), "g-toast sent")
+        after = self._chip(page)
+        self.assertEqual(after["busy"], "false")
+        self.assertIn(label, after["a"])
+        self.assertEqual(self._sel(page), {"v": to, "off": False})
+        # The hub's final word: still Sent, nothing else said. Then a reading of Gemstone's schedule (here:
+        # it still has the old off time) replaces the change that was only sent.
+        old = sel["v"]
+        self.rewrite_state = lambda j: j.get("schedule") and j["schedule"].update(off_time=old)
+        self.stage = "final"
+        page.wait_for_timeout(4000)
+        self.assertNotIn("Not", page.evaluate(TOAST) or "")
+        self.wait(page, f"() => document.getElementById('t-sched-a').textContent === {before['a']!r}")
+
+    def test_a_refusal_after_sent_replaces_it_and_puts_the_chip_back(self):
+        self._staged("gemstone_tonight")
+        page = self.open()
+        self._sched(page)
+        before = self._chip(page)
+        to = self._other_off_time(page)
+        label = self._label(page, to)
+        page.select_option("#gs-pop select.g-sel", to)
+        self.wait(page, "() => /^Sent/.test(document.getElementById('gs-toast-text').textContent)")
+        self.assertIn(label, self._chip(page)["a"])
+        self.stage = "refuse"
+        self.wait(page, "() => /^Not sent/.test(document.getElementById('gs-toast-text').textContent)")
+        self.assertEqual(page.evaluate(TOAST), "Not sentTry again.")
+        self.assertEqual(page.evaluate("() => document.getElementById('gs-toast').className"), "g-toast err")
+        page.wait_for_timeout(300)
+        self.assertEqual(self._chip(page)["a"], before["a"])
+
+    def test_an_off_time_sent_on_a_phone_says_sent_and_when_to_look(self):
+        import re
+        self._staged("gemstone_tonight")
+        page = self.open(390, 844)
+        self._sched(page)
+        to = self._other_off_time(page)
+        label = self._label(page, to)
         page.select_option("#gs-pop select.g-sel", to)
         self.wait(page, "() => !document.getElementById('gs-toast').hidden")
+        self.assertRegex(page.evaluate(TOAST), r"^SentCheck the lights (tomorrow )?at " + re.escape(label) + r"\.$")
+
+    def test_lights_stay_off_tonight_sent_names_tonights_on_time_and_keeps_the_hero(self):
+        import re
+
+        from gemstone.connector import reads
+        self._staged("gemstone_dark_tonight")
+        # Tonight's on time (the test site has no sunset, so set it): the Sent line names it.
+        real = reads.schedule
+        self.enterContext(mock.patch.object(reads, "schedule", lambda *a, **k: dict(real(*a, **k), on_at="16:45")))
+        page = self.open()
+        hero = page.inner_text("#t-name")
+        before = self._chip(page)
+        self._sched(page)
+        self.hold = lambda body: body.get("control") == "gemstone_dark_tonight"
+        page.click("#gs-pop .g-tg")
+        self.pump_until(page, lambda: len(self.held) >= 1)
+        page.wait_for_timeout(300)
+        self.assertEqual(self._chip(page)["a"], before["a"])  # not "Schedule off" before it was sent
+        self.release()
+        self.wait(page, "() => !document.getElementById('gs-toast').hidden")
+        text = page.evaluate(TOAST)
+        self.assertRegex(text, self.SENT_WALL.format(what=re.escape("Lights stay off tonight"),
+                                                     at=re.escape("4:45 PM")))
+        self.assertEqual(page.inner_text("#t-name"), hero)  # Sent never turns the hero off
+        self.assertIn("Schedule off", self._chip(page)["a"])  # the request, framed by Sent
+
+    def test_a_schedule_change_gemstone_does_not_acknowledge_ends_sent_through_the_real_hub(self):
+        """No rewrite: the fake hub and connector as they are. Gemstone answers a schedule write with nothing
+        to check, so it ends Sent (never "Lights go off at ..." alone)."""
+        self.close_on_poll = True
+        page = self.open()
+        self._sched(page)
+        page.select_option("#gs-pop select.g-sel", self._other_off_time(page))
+        self.wait(page, "() => !document.getElementById('gs-toast').hidden")
         page.wait_for_timeout(500)
-        self.assertEqual(page.evaluate(TOAST), "Sent. Check the lights to be sure.")
-        self.assertEqual(page.get_attribute("#t-sched", "aria-busy"), "false")
+        self.assertRegex(page.evaluate(TOAST), r"^Sent \u00b7 Lights go off at ")
+        self.assertEqual(self._chip(page)["busy"], "false")
 
     def test_lights_stay_off_tonight_turns_the_hero_off_only_on_the_answer(self):
         page = self.open()
         self.assertNotEqual(page.inner_text("#t-name"), "Lights off")
+        before = self._chip(page)
         self._sched(page)
         self.hold = lambda body: body.get("control") == "gemstone_dark_tonight"
         page.click("#gs-pop .g-tg")
@@ -500,9 +678,12 @@ class TonightPageTests(ConnectorCase):
         page.wait_for_timeout(500)
         self.assertIsNone(page.evaluate(TOAST))
         self.assertNotEqual(page.inner_text("#t-name"), "Lights off")  # not before the answer
+        self.assertEqual(self._chip(page)["a"], before["a"])  # nor "Schedule off" on the chip
+        self.assertEqual(page.get_attribute("#gs-pop .g-tg", "aria-label"), "Schedule on")
         self.release()
-        self.wait(page, "() => /Lights stay off tonight/.test(document.getElementById('gs-toast-text').textContent)")
+        self.wait(page, "() => document.getElementById('gs-toast-text').textContent === 'Lights stay off tonight'")
         self.assertEqual(page.inner_text("#t-name"), "Lights off")
+        self.assertIn("Schedule off", self._chip(page)["a"])
 
     def test_a_refused_schedule_change_says_not_sent_and_puts_the_time_back(self):
         def refuse(j):
@@ -518,6 +699,7 @@ class TonightPageTests(ConnectorCase):
         self.assertEqual(page.evaluate(TOAST), "Not sentTry again.")
         self.assertEqual(page.evaluate("() => document.getElementById('gs-toast').className"), "g-toast err")
         self.assertEqual(page.eval_on_selector("#gs-pop select.g-sel", "s => s.value"), was)
+        self.assertEqual(self._chip(page)["busy"], "false")
 
     def test_an_unconfirmed_schedule_change_is_amber(self):
         def timeout(j):
@@ -543,7 +725,10 @@ class TonightPageTests(ConnectorCase):
         page.click("#gs-pop .g-tg")
         self.wait(page, "() => !document.getElementById('gs-toast').hidden")
         page.wait_for_timeout(800)
-        self.assertEqual(page.evaluate(TOAST), "Sent. Check the lights to be sure.")
+        # No on time known (no sunset for the site): no time is made up.
+        self.assertEqual(page.evaluate(TOAST), "Sent \u00b7 Lights stay off tonightGemstone doesn't confirm schedules. "
+                                               "Check the lights.")
+        self.assertEqual(page.evaluate("() => document.getElementById('gs-toast').className"), "g-toast sent")
         self.assertEqual(page.inner_text("#t-name"), before)
 
     def test_a_paused_schedule_change_says_the_p1_words_for_guests_and_admins(self):

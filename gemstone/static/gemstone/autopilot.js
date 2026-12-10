@@ -29,15 +29,36 @@
   }
   const hhmm = (d) => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
   let toastT = null;
+  // ``text`` a string, or [head, line] (a bold head and a second line). ``err``: true = red, 'warn' = amber.
   function toast(text, err) {
-    const t = $('gs-toast');
-    $('gs-toast-text').textContent = text;
-    t.classList.toggle('err', !!err);
+    const t = $('gs-toast'), tx = $('gs-toast-text');
+    tx.textContent = '';
+    if (Array.isArray(text)) {
+      tx.appendChild(h('b', '', text[0]));
+      tx.appendChild(h('span', 'g-tline', text[1]));
+    } else tx.textContent = text;
+    t.classList.toggle('err', !!err && err !== 'warn');
+    t.classList.toggle('warn', err === 'warn');
+    t.classList.remove('sent');
     t.hidden = false;
     clearTimeout(toastT);
     toastT = setTimeout(() => { t.hidden = true; }, 4000);
   }
 
+  // A save that failed, in the page's words (UX), never the hub's text: amber "Not confirmed" when it
+  // may have saved; red "Not saved" with the P1 words when control is paused; else red "Not saved" /
+  // "Try again.".
+  const PAUSED_ADMIN = 'Control is paused for maintenance.';
+  function failWords(e) {
+    if (e && e.unconfirmed) return [['Not confirmed', 'The plan may not have saved. Check it, then try again.'], 'warn'];
+    const rows = (e && e.results) || [];
+    if (rows.length && rows.every((r) => r.reason === 'paused')) {
+      const admin = window.GemstoneCmd && window.GemstoneCmd.admin ? window.GemstoneCmd.admin() : true;
+      const core = window.GemstoneCore || {};
+      return [['Not saved', admin ? PAUSED_ADMIN : (core.PAUSED_LINE || 'Control is paused for now. Try again later.')], true];
+    }
+    return [['Not saved', 'Try again.'], true];
+  }
   // Every control saves straight away: show the change, send it, put it back if it fails.
   let chain = Promise.resolve();
   function save(body, apply, msg) {
@@ -57,7 +78,7 @@
         if (msg && !(res && res.sent)) toast(msg);
       } catch (e) {
         A = before;
-        toast(e.message === 'Failed to fetch' ? "Can't reach the hub" : e.message, true);
+        toast.apply(null, failWords(e));
       }
       render();
     });

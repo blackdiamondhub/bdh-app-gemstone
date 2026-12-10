@@ -1673,6 +1673,10 @@ class OptimisticUiTests(SimpleTestCase):
         self.assertNotIn("toast(", sched[:first_await])
         self.assertNotIn("on: false", sched[:first_await])
         self.assertIn("Core.resultFor(results)", sched)
+        # The request is never written into the displayed schedule before the hub answers (reviewer r4).
+        self.assertNotRegex(sched[:first_await], r"S\.schedule(\.\w+)?\s*=[^=]")
+        # "Sent" (and the chip showing the change) only once the hub handed it to Gemstone (UX).
+        self.assertIn("Core.pendingPhase(st) === 'dispatched'", sched)
 
     def test_poll_does_not_overwrite_a_pending_write(self):
         self.assertRegex(self.js, r"if \(pending\) return;")

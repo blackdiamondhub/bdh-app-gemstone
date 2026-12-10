@@ -73,8 +73,8 @@
   async function cmd(ids, control, value, correlation) {
     const res = await Core.command(cmdDeps, S.controllers, ids, control, value, correlation);
     const sum = Core.summarize(res.results);
-    if (sum.level === 'fail') throw Object.assign(new Error(sum.text), { correlation: res.correlation });
-    if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true, correlation: res.correlation });
+    if (sum.level === 'fail') throw Object.assign(new Error(sum.text), { correlation: res.correlation, results: res.results });
+    if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true, correlation: res.correlation, results: res.results });
     if (sum.level === 'partial') toast(sum.text, true);
     // Sent, and Gemstone didn't say it applied: say so, not "done". Callers keep this toast: their own
     // words ("Autopilot on", "The house is back…") follow only when it's not ``sent``.
@@ -90,7 +90,7 @@
     if (!a) throw new Error('Waiting to connect');
     return (await cmd([a], control, value)).results[0];
   }
-  window.GemstoneCmd = { anchor: cmdAnchor };
+  window.GemstoneCmd = { anchor: cmdAnchor, admin: () => !!S.admin };
   const connectedIds = (ids) => ids.filter((id) => { const c = (S.controllers || []).find((x) => x.id === id); return c && c.connected; });
   function fmtTime(d) {
     if (!(d instanceof Date)) d = new Date(d);
@@ -115,8 +115,9 @@
       else if (p && typeof p === 'object') tx.appendChild(h('b', '', p.b));
       else tx.appendChild(document.createTextNode(String(p)));
     });
-    t.classList.toggle('err', !!err && err !== 'warn');
+    t.classList.toggle('err', !!err && err !== 'warn' && err !== 'sent');
     t.classList.toggle('warn', err === 'warn');
+    t.classList.toggle('sent', err === 'sent');  // final "Sent": neutral grey with the i (not green, not red)
     b.hidden = !action;
     b.onclick = action ? () => { t.hidden = true; action.onTap(); } : null;
     if (action) b.textContent = action.label;
@@ -470,6 +471,7 @@
       // A change Gemstone confirmed stays on the hero until a reading taken after it says otherwise.
       Core.applyHeld(s.controllers, HELD);
       S = s;
+      schedSent = null;  // a reading of Gemstone's schedule replaces a schedule change only sent
       fixSel();
       checkTry();
       renderView();
@@ -931,9 +933,27 @@
     const m = Math.max(1, Math.round(ms / 60e3)), hh = Math.floor(m / 60);
     return (hh ? hh + 'h ' : '') + (m % 60) + 'm';
   }
-  let schedBusy = 0;  // schedule changes out to the lights, not answered yet
+  let schedBusy = 0;  // schedule changes not yet handed to the lights (accepted, not dispatched)
+  // A schedule change the hub handed to Gemstone ("Sent"; Gemstone doesn't confirm schedules): the chip
+  // shows it, framed by the Sent toast, until the next reading of Gemstone's schedule (UX).
+  let schedSent = null;
+  const schedShown = () => (schedSent && S.schedule ? applySched(clone(S.schedule), schedSent) : S.schedule);
+  // The schedule being edited (the sunset stepper), not sent yet. ``S.schedule`` is only ever what Gemstone
+  // was read as or what the hub answered for: the chip never shows a request as if it were the schedule.
+  let schedDraft = null;
+  // ``body`` (a schedule change) applied to a schedule copy ``sc``: the same rule for a draft and an answer.
+  function applySched(sc, body) {
+    if ('dark' in body) sc.dark = body.dark ? { until: '' } : null;
+    if ('off_time' in body) sc.off_time = body.off_time;
+    if ('on_offset' in body) {
+      sc.on_offset = body.on_offset;
+      if (sc.on_time !== 'sunrise') sc.on_time = 'sunset';
+      if (sc.sunset) { const t = atToday(sc.sunset); t.setMinutes(t.getMinutes() + sc.on_offset); sc.on_at = hhmm(t); }
+    }
+    return sc;
+  }
   function renderSched() {
-    const sc = S.schedule, sn = S.schedule_now, b = $('t-sched');
+    const sc = schedShown(), sn = S.schedule_now, b = $('t-sched');
     // A schedule change out to the lights: the chip spins until the hub answers (nothing is claimed yet).
     b.classList.toggle('busy', !!schedBusy);
     b.setAttribute('aria-busy', schedBusy ? 'true' : 'false');
@@ -978,7 +998,8 @@
     if (schedBusy) p.querySelectorAll('button, select').forEach((x) => { x.disabled = true; });
   }
   function buildSchedRows(p) {
-    const sc = S.schedule, sn = S.schedule_now;
+    // While a change is out the popover shows the schedule as it is (busy), not the request.
+    const sc = (!schedBusy && schedDraft) || schedShown(), sn = S.schedule_now;
     if (sn && sn.until) {
       p.appendChild(h('div', 'g-schh', '')).appendChild(h('b', '', '\u{1F4C5} ' + sn.name));
       p.appendChild(h('div', 'g-schn', (sn.starts ? 'Runs tonight ' + fmtTime(new Date(sn.starts)) : 'Running now')
@@ -1033,43 +1054,75 @@
   function redrawSched() {
     if (!pop.hidden && pop.classList.contains('g-schp')) { pop.textContent = ''; buildSched(pop); }
   }
-  let nudgeT = null, nudgeFrom = null;
+  let nudgeT = null;
   function nudgeOffset(d) {
-    const sc = S.schedule;
-    if (nudgeFrom == null) nudgeFrom = clone(sc);
-    sc.on_offset = clamp(sc.on_offset + d, OFF_MIN, OFF_MAX);
-    if (sc.on_time !== 'sunrise') sc.on_time = 'sunset';
-    if (sc.sunset) { const t = atToday(sc.sunset); t.setMinutes(t.getMinutes() + sc.on_offset); sc.on_at = hhmm(t); }
+    if (schedBusy) return;
+    // The stepper edits a draft; the chip keeps the schedule as it is until the hub answers.
+    const sc = schedDraft || (schedDraft = clone(schedShown()));
+    applySched(sc, { on_offset: clamp(sc.on_offset + d, OFF_MIN, OFF_MAX) });
     // A guest's off time must stay after the new on time: snap to the first valid option.
     if (!S.admin && sc.off_time && nightMin(sc.off_time) <= nightMin(guestAfter(sc))) {
       const first = offOptions(sc)[0];
       if (first) sc.off_time = first;
     }
-    renderSched(); redrawSched();
+    redrawSched();
     clearTimeout(nudgeT);
     nudgeT = setTimeout(() => {
-      const prev = nudgeFrom; nudgeFrom = null;
-      const body = { on_offset: sc.on_offset };
-      if (sc.off_time !== prev.off_time) body.off_time = sc.off_time;
-      setSchedule(body, prev);
+      const want = schedDraft; schedDraft = null;
+      if (!want) return;
+      const body = { on_offset: want.on_offset };
+      if (want.off_time !== schedShown().off_time) body.off_time = want.off_time;
+      setSchedule(body);
     }, 700);
   }
-  // Tonight's schedule and "Lights stay off tonight". The controls stay where they were put and the
-  // chip spins (schedBusy) until the hub answers; the toast comes only from that answer, in the page's
-  // result words: done (the usual words), "Sent. Check the lights to be sure.", red "Not sent" /
-  // "Try again." (or the P1 paused words), amber "Not confirmed". The hero shows the lights off only for
-  // a light seen or confirmed off, like a play.
-  async function setSchedule(body, prev) {
-    prev = prev || clone(S.schedule);
-    if ('off_time' in body) S.schedule.off_time = body.off_time;
-    if ('dark' in body) S.schedule.dark = body.dark ? { until: '' } : null;
+  // Tonight's schedule and "Lights stay off tonight". The chip and popover keep showing the schedule as
+  // it is, with a spinner (schedBusy), until the hub hands the change to Gemstone; nothing is claimed
+  // before that. Then (UX): the spinner stops, the popover comes back, the chip shows the change framed
+  // by the neutral "Sent" toast (Gemstone doesn't confirm schedules). A later answer replaces it: done
+  // (one line, the usual words), red "Not sent" / "Try again." (or the P1 paused words), amber "Not
+  // confirmed", and the chip goes back. The hero shows the lights off only for a light seen or confirmed
+  // off, like a play.
+  function schedSentToast(body) {
+    const sc = applySched(clone(S.schedule || {}), body), fmt = (t) => fmtTime(atToday(t));
+    let what, at;
+    if ('dark' in body) {
+      at = sc.on_at;
+      what = body.dark ? 'Lights stay off tonight' : 'Lights come on at ' + (at ? fmt(at) : 'sunset');
+    } else if ('on_offset' in body) {
+      at = sc.on_at;
+      what = 'Lights come on at ' + (at ? fmt(at) : 'sunset');
+    } else {
+      at = body.off_time;
+      what = 'Lights go off at ' + fmt(at);
+    }
+    const check = Core.checkLightsAt(at, hhmm(new Date()), fmt);
+    // The phone: "Sent" / "Check the lights at 9 PM." (no room for the rest).
+    toast(PHONE.matches ? [{ b: 'Sent' }, { line: check }]
+      : [{ b: 'Sent' }, ' \u00b7 ' + what, { line: Core.NO_SCHED_ACK + check }], 'sent');
+  }
+  async function setSchedule(body) {
+    clearTimeout(nudgeT);
+    schedDraft = null;
+    const mine = {};
+    let busy = true, told = false;
+    const unbusy = () => { if (busy) { busy = false; schedBusy--; } };
+    const sent = () => {
+      unbusy();
+      schedSent = Object.assign({}, schedSent, body, { _by: mine });
+      if (!told) { told = true; schedSentToast(body); }
+      renderView(); redrawSched();
+    };
+    // Handed to Gemstone (dispatched, still pending): "Sent" now; a later answer can still replace it.
+    const deps = Object.assign({}, cmdDeps, {
+      onState: (st) => { if (Core.pendingPhase(st) === 'dispatched') sent(); },
+    });
     schedBusy++;
     pending++;
     renderView(); redrawSched();
     let res = null;
     try {
       if ('dark' in body) {
-        res = await Core.command(cmdDeps, S.controllers, connectedIds(ctrls().map((c) => c.id)),
+        res = await Core.command(deps, S.controllers, connectedIds(ctrls().map((c) => c.id)),
           'gemstone_dark_tonight', !!body.dark);
       } else {
         const a = Core.anchor(S.controllers);
@@ -1077,10 +1130,10 @@
           const v = {};
           if ('on_offset' in body) v.on_offset = body.on_offset;
           if ('off_time' in body) v.off_time = body.off_time;
-          res = await Core.command(cmdDeps, S.controllers, [a], 'gemstone_tonight', v);
+          res = await Core.command(deps, S.controllers, [a], 'gemstone_tonight', v);
         }
       }
-    } finally { schedBusy--; pending--; }
+    } finally { unbusy(); pending--; }
     const results = (res && res.results) || [];
     const done = results.filter((x) => x.state === 'observed' || x.state === 'confirmed');
     if (body.dark) {
@@ -1093,17 +1146,21 @@
       });
     }
     const phase = Core.resultPhase(results);
+    const drop = () => { if (schedSent && schedSent._by === mine) schedSent = null; };
     if (!res) {
-      S.schedule = prev;
+      drop();
       toast('Waiting to connect', true);
     } else if (phase === 'seen' || phase === 'confirmed') {
+      drop();
+      if (S.schedule) applySched(S.schedule, body);
+      // Done: one line, the usual words (UX: no "Confirmed by" on a schedule).
       if ('dark' in body) toast(body.dark ? 'Lights stay off tonight' : 'Schedule back on');
       else if ('off_time' in body) toast(['Lights go off at ', { b: fmtTime(atToday(body.off_time)) }]);
-      else if (S.schedule.on_at) toast(['Lights come on at ', { b: fmtTime(atToday(S.schedule.on_at)) }]);
+      else if (S.schedule && S.schedule.on_at) toast(['Lights come on at ', { b: fmtTime(atToday(S.schedule.on_at)) }]);
     } else if (phase === 'sent') {
-      toast(Core.SENT_TEXT);
+      sent();  // an older hub's final dispatched, or the hub's final word after the pending one
     } else {
-      if (!done.length && !results.some((x) => x.sent)) S.schedule = prev;
+      drop();
       const r = Core.resultFor(results);
       const shell = results.find((x) => x.code === 'no_shell');
       if (shell) r.line = shell.error;  // outside the hub's page: say where to open it

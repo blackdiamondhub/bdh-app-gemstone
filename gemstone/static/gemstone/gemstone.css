@@ -73,11 +73,11 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .band{display:flex;gap:24px;align-items:center;height:150px;flex:none}
 .gs .pnl{background:var(--s1);border-radius:24px;height:140px;padding:20px 28px;display:flex;flex-direction:column;justify-content:center;gap:14px;min-width:0}
 .gs .t-bright{flex:3 1 0;min-width:0}
-.gs .t-sched{flex:2 1 0;align-items:flex-start;gap:8px;text-align:left;cursor:pointer}
+.gs .t-sched{flex:2 1 0;align-items:flex-start;gap:8px;text-align:left;cursor:pointer;position:relative;min-height:48px}
 .gs .t-sched .s1{font-size:30px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .gs .t-sched .s2{font-size:20px;color:var(--t2)}
 .gs .t-sched.off .s1{color:var(--t2)}
-.gs .t-sched.busy .s2:after{content:"";display:inline-block;width:12px;height:12px;margin-left:8px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;animation:gs-spin .8s linear infinite;vertical-align:-1px}
+.gs .t-sched.busy:after{content:"";position:absolute;top:12px;right:12px;width:14px;height:14px;border-radius:50%;border:2px solid var(--t2);border-top-color:transparent;animation:gs-spin .8s linear infinite;pointer-events:none}
 .gs .pop.g-schp[aria-busy="true"] button:disabled,.gs .pop.g-schp[aria-busy="true"] select:disabled{opacity:.45;cursor:wait}
 .gs .lbl{font-size:20px;color:var(--t2);display:flex;justify-content:space-between}
 .gs .sl{height:72px;border-radius:20px;background:var(--s3);position:relative;overflow:hidden;touch-action:none;cursor:pointer}
@@ -299,6 +299,8 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .g-toast{position:absolute;left:50%;bottom:40px;transform:translateX(-50%);background:#f2f2f2;color:#111;border-radius:22px;padding:0 28px;min-height:80px;display:flex;align-items:center;gap:26px;font-size:22px;box-shadow:0 10px 40px #000a;z-index:30;max-width:1200px}
 .gs .g-toast.err{background:#ffdddd}
 .gs .g-toast.warn{background:#ffecc2}
+.gs .g-toast.sent{background:#e4e7ec}
+.gs .g-toast.sent #gs-toast-text>b:first-child:before{content:"i";display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin-right:10px;border-radius:50%;box-shadow:inset 0 0 0 2px #5b6470;color:#5b6470;font:italic 700 14px Georgia,serif;vertical-align:2px}
 .gs .g-toast .g-tline{display:block;font-size:.85em;margin-top:2px}
 .gs .g-toast .g-tact{min-height:56px;padding:0 12px;border-radius:14px}
 /* card ⋯ menu */

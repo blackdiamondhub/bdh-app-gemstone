@@ -96,6 +96,19 @@ test('offTimeOptions: admins get 5 PM to 3 AM in night order', () => {
   assert.ok(opts.indexOf('23:45') < opts.indexOf('00:00'));
 });
 
+test('checkLightsAt: when to look after a schedule Gemstone does not confirm; tomorrow once it passed', () => {
+  const f = (t) => 'T' + t;
+  assert.equal(core.NO_SCHED_ACK, "Gemstone doesn't confirm schedules. ");
+  assert.equal(core.checkLightsAt('21:00', '10:00', f), 'Check the lights at T21:00.');
+  assert.equal(core.checkLightsAt('21:00', '20:59', f), 'Check the lights at T21:00.');
+  assert.equal(core.checkLightsAt('21:00', '21:00', f), 'Check the lights tomorrow at T21:00.');
+  assert.equal(core.checkLightsAt('21:00', '23:30', f), 'Check the lights tomorrow at T21:00.');
+  // after midnight is later in the night, both ways
+  assert.equal(core.checkLightsAt('01:00', '23:30', f), 'Check the lights at T01:00.');
+  assert.equal(core.checkLightsAt('22:00', '00:30', f), 'Check the lights tomorrow at T22:00.');
+  assert.equal(core.checkLightsAt('', '10:00', f), 'Check the lights.');
+});
+
 test('heroHidden matches the pinned bar observer', () => {
   const root = { top: 0, bottom: 1000, height: 1000 };
   const hero = (top, h) => ({ top, bottom: top + h, height: h });
