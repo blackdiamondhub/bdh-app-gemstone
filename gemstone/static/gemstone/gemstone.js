@@ -931,8 +931,12 @@
     const m = Math.max(1, Math.round(ms / 60e3)), hh = Math.floor(m / 60);
     return (hh ? hh + 'h ' : '') + (m % 60) + 'm';
   }
+  let schedBusy = 0;  // schedule changes out to the lights, not answered yet
   function renderSched() {
     const sc = S.schedule, sn = S.schedule_now, b = $('t-sched');
+    // A schedule change out to the lights: the chip spins until the hub answers (nothing is claimed yet).
+    b.classList.toggle('busy', !!schedBusy);
+    b.setAttribute('aria-busy', schedBusy ? 'true' : 'false');
     // A schedule that has the lights now or later tonight owns the pill, not Autopilot.
     if (sn && sn.until) {
       b.hidden = false;
@@ -968,6 +972,12 @@
   const guestAfter = (sc) => core.guestAfter(sc, S.guest_fallback);
   const offOptions = (sc) => core.offTimeOptions(sc, { admin: !!S.admin, guestFallback: S.guest_fallback });
   function buildSched(p) {
+    buildSchedRows(p);
+    // While a change is out to the lights its controls stay where they were put, and wait.
+    p.setAttribute('aria-busy', schedBusy ? 'true' : 'false');
+    if (schedBusy) p.querySelectorAll('button, select').forEach((x) => { x.disabled = true; });
+  }
+  function buildSchedRows(p) {
     const sc = S.schedule, sn = S.schedule_now;
     if (sn && sn.until) {
       p.appendChild(h('div', 'g-schh', '')).appendChild(h('b', '', '\u{1F4C5} ' + sn.name));
@@ -1044,34 +1054,63 @@
       setSchedule(body, prev);
     }, 700);
   }
+  // Tonight's schedule and "Lights stay off tonight". The controls stay where they were put and the
+  // chip spins (schedBusy) until the hub answers; the toast comes only from that answer, in the page's
+  // result words: done (the usual words), "Sent. Check the lights to be sure.", red "Not sent" /
+  // "Try again." (or the P1 paused words), amber "Not confirmed". The hero shows the lights off only for
+  // a light seen or confirmed off, like a play.
   async function setSchedule(body, prev) {
     prev = prev || clone(S.schedule);
-    const before = ctrls().map((c) => [c, c.state]);
-    if ('off_time' in body) { S.schedule.off_time = body.off_time; toast(['Lights go off at ', { b: fmtTime(atToday(body.off_time)) }]); }
-    if ('on_offset' in body && S.schedule.on_at) toast(['Lights come on at ', { b: fmtTime(atToday(S.schedule.on_at)) }]);
-    if ('dark' in body) {
-      S.schedule.dark = body.dark ? { until: '' } : null;
-      if (body.dark) ctrls().forEach((c) => { c.state = Object.assign({}, c.state, { on: false }); });
-      toast(body.dark ? "Lights stay off tonight" : 'Schedule back on');
-    }
-    renderView(); redrawSched();
+    if ('off_time' in body) S.schedule.off_time = body.off_time;
+    if ('dark' in body) S.schedule.dark = body.dark ? { until: '' } : null;
+    schedBusy++;
     pending++;
+    renderView(); redrawSched();
+    let res = null;
     try {
       if ('dark' in body) {
-        await cmd(connectedIds(ctrls().map((c) => c.id)), 'gemstone_dark_tonight', !!body.dark);
+        res = await Core.command(cmdDeps, S.controllers, connectedIds(ctrls().map((c) => c.id)),
+          'gemstone_dark_tonight', !!body.dark);
       } else {
         const a = Core.anchor(S.controllers);
-        if (!a) throw new Error('Waiting to connect');
-        const v = {};
-        if ('on_offset' in body) v.on_offset = body.on_offset;
-        if ('off_time' in body) v.off_time = body.off_time;
-        await cmd([a], 'gemstone_tonight', v);
+        if (a) {
+          const v = {};
+          if ('on_offset' in body) v.on_offset = body.on_offset;
+          if ('off_time' in body) v.off_time = body.off_time;
+          res = await Core.command(cmdDeps, S.controllers, [a], 'gemstone_tonight', v);
+        }
       }
-    } catch (e) {
+    } finally { schedBusy--; pending--; }
+    const results = (res && res.results) || [];
+    const done = results.filter((x) => x.state === 'observed' || x.state === 'confirmed');
+    if (body.dark) {
+      done.forEach((row) => {
+        const c = ctrlById(row.id);
+        if (!c) return;
+        c.state = Object.assign({}, c.state, { on: false });
+        if (row.confirmed) HELD[String(c.id)] = { on: false, pattern: null, at: row.at };
+        else delete HELD[String(c.id)];
+      });
+    }
+    const phase = Core.resultPhase(results);
+    if (!res) {
       S.schedule = prev;
-      before.forEach(([c, st]) => { c.state = st; });
-      fail(e);
-    } finally { pending--; renderView(); redrawSched(); if (!pending) refreshSoon(2000); }
+      toast('Waiting to connect', true);
+    } else if (phase === 'seen' || phase === 'confirmed') {
+      if ('dark' in body) toast(body.dark ? 'Lights stay off tonight' : 'Schedule back on');
+      else if ('off_time' in body) toast(['Lights go off at ', { b: fmtTime(atToday(body.off_time)) }]);
+      else if (S.schedule.on_at) toast(['Lights come on at ', { b: fmtTime(atToday(S.schedule.on_at)) }]);
+    } else if (phase === 'sent') {
+      toast(Core.SENT_TEXT);
+    } else {
+      if (!done.length && !results.some((x) => x.sent)) S.schedule = prev;
+      const r = Core.resultFor(results);
+      const shell = results.find((x) => x.code === 'no_shell');
+      if (shell) r.line = shell.error;  // outside the hub's page: say where to open it
+      toast([{ b: r.pill }, { line: r.line }], r.tone === 'warn' ? 'warn' : true);
+    }
+    renderView(); redrawSched();
+    if (!pending) refreshSoon(2000);
   }
 
   // Autopilot's event tonight (a holiday or a game): its patterns, folded away until asked for.

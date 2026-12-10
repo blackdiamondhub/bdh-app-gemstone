@@ -25,6 +25,12 @@
     for any live preview still on its way, before putting the house back, so the restore is never
     overtaken and never skipped. Nothing about the house is claimed until a restore's reply says so;
     a preview Gemstone refused changed nothing, so nothing is sent and nothing is said;
+  - Tonight's schedule (on and off times) and "Lights stay off tonight" say nothing until the hub
+    answers: the controls stay where they were put and the schedule chip spins meanwhile; then the
+    usual words when done, "Sent. Check the lights to be sure.", red "Not sent" / "Try again." (or the
+    paused words), or amber "Not confirmed". The hero shows the lights off only for a light Gemstone
+    confirmed or was seen off, as for a play. Gemstone acknowledges no settings write, so an on or
+    off time change ends "Sent" (the chosen time stays) until it does;
   - while appliance control is paused, admins read "Control is paused for maintenance."; guests read
     the SDK's "Control is paused for now. Try again later.", on the Tonight pill too.
 - The command ticket carries the page's signed visitor id (SDK 0.67 `ap.ticket(request)`); nothing

@@ -77,6 +77,8 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .t-sched .s1{font-size:30px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .gs .t-sched .s2{font-size:20px;color:var(--t2)}
 .gs .t-sched.off .s1{color:var(--t2)}
+.gs .t-sched.busy .s2:after{content:"";display:inline-block;width:12px;height:12px;margin-left:8px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;animation:gs-spin .8s linear infinite;vertical-align:-1px}
+.gs .pop.g-schp[aria-busy="true"] button:disabled,.gs .pop.g-schp[aria-busy="true"] select:disabled{opacity:.45;cursor:wait}
 .gs .lbl{font-size:20px;color:var(--t2);display:flex;justify-content:space-between}
 .gs .sl{height:72px;border-radius:20px;background:var(--s3);position:relative;overflow:hidden;touch-action:none;cursor:pointer}
 .gs .sl .f{position:absolute;top:0;bottom:0;left:0;width:0;background:linear-gradient(90deg,#7a2a1c,var(--acc));border-radius:20px}

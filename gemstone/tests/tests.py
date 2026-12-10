@@ -1664,6 +1664,16 @@ class OptimisticUiTests(SimpleTestCase):
         sched = self.body("setSchedule")
         self.assertLess(sched.index("pending++"), sched.index("await "))
 
+    def test_a_schedule_change_claims_nothing_before_the_hub_answers(self):
+        # The schedule's controls stay where they were put and spin (schedBusy) while it's out; its toast
+        # and the hero's "Lights off" come only from the hub's answer (page tests hold that answer).
+        sched = self.body("setSchedule")
+        first_await = sched.index("await ")
+        self.assertLess(sched.index("schedBusy++"), first_await)
+        self.assertNotIn("toast(", sched[:first_await])
+        self.assertNotIn("on: false", sched[:first_await])
+        self.assertIn("Core.resultFor(results)", sched)
+
     def test_poll_does_not_overwrite_a_pending_write(self):
         self.assertRegex(self.js, r"if \(pending\) return;")
 
