@@ -296,6 +296,8 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .pop input{height:64px;border-radius:14px;background:var(--bg);border:2px solid var(--blue);color:var(--t);font:inherit;font-size:22px;padding:0 18px;outline:0;flex:none}
 .gs .g-toast{position:absolute;left:50%;bottom:40px;transform:translateX(-50%);background:#f2f2f2;color:#111;border-radius:22px;padding:0 28px;min-height:80px;display:flex;align-items:center;gap:26px;font-size:22px;box-shadow:0 10px 40px #000a;z-index:30;max-width:1200px}
 .gs .g-toast.err{background:#ffdddd}
+.gs .g-toast.warn{background:#ffecc2}
+.gs .g-toast .g-tline{display:block;font-size:.85em;margin-top:2px}
 .gs .g-toast .g-tact{min-height:56px;padding:0 12px;border-radius:14px}
 /* card ⋯ menu */
 .gs .pop.g-cmenu{width:320px;background:#1c1f26;border-radius:18px;padding:8px;gap:0;border:1px solid #ffffff14;box-shadow:0 18px 50px #0009}

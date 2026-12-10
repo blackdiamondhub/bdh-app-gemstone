@@ -503,5 +503,7 @@ test('the page: confirmed updates the hero and holds it; Autopilot and undo keep
   assert.match(js, /if \(row\.confirmed\) HELD\[String\(c\.id\)\] = /);
   assert.match(js, /Core\.applyHeld\(s\.controllers, HELD\);\s*S = s;/);
   assert.match(auto, /if \(msg && !\(res && res\.sent\)\) toast\(msg\);/);
-  assert.match(js, /if \(told && sentOnly\) \{/);
+  // "The house is back" only when the undo came back ok; Sent says Sent; anything else always says so.
+  assert.match(js, /outcome = r\.level === 'ok' \? 'back' : r\.level === 'sent' \? 'sent' : 'not_sent';/);
+  assert.match(js, /else if \(told && outcome === 'sent'\) \{/);
 });

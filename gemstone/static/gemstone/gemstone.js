@@ -106,14 +106,17 @@
   // ------------------------------------------------------------ toast + popover
   let toastTimer = null;
   // ``action`` = { label, onTap } adds a button (e.g. "Show it again") and keeps the toast up longer.
+  // ``err``: true = red (not sent), 'warn' = amber (not confirmed: it may have changed).
   function toast(parts, err, action) {
     const t = $('gs-toast'), tx = $('gs-toast-text'), b = $('gs-toast-act');
     tx.textContent = '';
     (Array.isArray(parts) ? parts : [parts]).forEach((p) => {
-      if (p && typeof p === 'object') tx.appendChild(h('b', '', p.b));
+      if (p && typeof p === 'object' && p.line) tx.appendChild(h('span', 'g-tline', p.line));  // second line
+      else if (p && typeof p === 'object') tx.appendChild(h('b', '', p.b));
       else tx.appendChild(document.createTextNode(String(p)));
     });
-    t.classList.toggle('err', !!err);
+    t.classList.toggle('err', !!err && err !== 'warn');
+    t.classList.toggle('warn', err === 'warn');
     b.hidden = !action;
     b.onclick = action ? () => { t.hidden = true; action.onTap(); } : null;
     if (action) b.textContent = action.label;
@@ -1621,8 +1624,10 @@
     clearTimeout(t.timer);
     clearTimeout(C.liveT);
     T = null;
-    // Only "Sent" back (Gemstone didn't say it applied): keep that toast, never "The house is back".
-    let sentOnly = false;
+    // "The house is back" only when every targeted controller came back. Only "Sent" back (Gemstone
+    // didn't say it applied): that toast. Anything less always says so: some or all not sent (red), or
+    // not confirmed (amber: the lights may not have changed). Never silent.
+    let outcome = 'back';
     if (revert) {
       const list = t.ids.map(ctrlById).filter(Boolean);
       t.before.forEach(([c, st]) => { c.state = st; });
@@ -1632,15 +1637,20 @@
         let r = null;
         if (t.undo) r = await cmd(t.ids, 'gemstone_undo', { of: t.undo });
         else if (!t.prevOn && list.length) r = await cmd(t.ids, 'power', false);
-        sentOnly = !!r && r.level === 'sent';
-      } catch (e) { fail(e); told = false; }
+        if (r) outcome = r.level === 'ok' ? 'back' : r.level === 'sent' ? 'sent' : 'not_sent';
+      } catch (e) { outcome = e && e.unconfirmed ? 'unconfirmed' : 'not_sent'; }
       finally { pending--; if (!pending) refreshSoon(2000); }
     } else renderView();
-    if (told && sentOnly) {
-      toast([C.dirty || C.id ? 'Your design was saved. ' : '', Core.SENT_TEXT],
+    const saved = C.dirty || C.id ? 'Your design was saved. ' : '';
+    if (outcome === 'not_sent') {
+      toast([saved, { b: 'Not sent' }, { line: 'Try again.' }], true);
+    } else if (outcome === 'unconfirmed') {
+      toast([saved, { b: 'Not confirmed' }, { line: 'The lights may not have changed. Check them, then try again.' }], 'warn');
+    } else if (told && outcome === 'sent') {
+      toast([saved, Core.SENT_TEXT],
         false, { label: 'Show it again', onTap: () => { if (view !== 'create') location.hash = '#create'; startTry(); } });
     } else if (told) {
-      toast([C.dirty || C.id ? 'Your design was saved. ' : '', 'The house is back to ', { b: t.prevOn ? t.prevName : 'off' }, '.'],
+      toast([saved, 'The house is back to ', { b: t.prevOn ? t.prevName : 'off' }, '.'],
         false, { label: 'Show it again', onTap: () => { if (view !== 'create') location.hash = '#create'; startTry(); } });
     }
   }

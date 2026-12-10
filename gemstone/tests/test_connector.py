@@ -7,6 +7,7 @@ test (``ExecuteHarness`` is strict).
 """
 
 import ast
+import asyncio
 import contextlib
 import datetime as dt
 import itertools
@@ -61,6 +62,36 @@ class _Owned:
             self._log.append((self.n, self.email, name, args[:1]))
             return await attr(*args, **kwargs)
         return write
+
+
+class _StubResponse:
+    status = 200
+
+    def __init__(self, body):
+        self.body = body
+
+    async def text(self):
+        return self.body
+
+    async def json(self, content_type=None):
+        return json.loads(self.body)
+
+
+class _StubSession:
+    """An aiohttp-shaped session answering ``body`` to every request; records (method, url, kwargs)."""
+
+    def __init__(self, body):
+        self.body = body
+        self.calls = []
+
+    def request(self, method, url, **kw):
+        self.calls.append((method, url, kw))
+
+        @contextlib.asynccontextmanager
+        async def cm():
+            yield _StubResponse(self.body)
+
+        return cm()
 
 
 class ConnectorCase(Fresh, TestCase):
@@ -297,12 +328,101 @@ class Sdk067Tests(ConnectorCase):
                 self.assertTrue(self.sent())
 
     def test_a_blank_or_non_string_reply_is_not_an_acknowledgment(self):
-        for reply in ("", "   ", None, 0, {"txId": "x"}):
+        for reply in ("", "   ", None, 0, {"txId": "x"}, "None", "null", " none "):
             self.assertFalse(send.has_tx(reply), reply)
         self.assertTrue(send.has_tx("tx-1"))
         for reply in (None, 1, "True", {}):
             self.assertFalse(send.landed(reply), reply)
         self.assertTrue(send.landed(True))
+
+    # -- reviewer r2 #1: the transaction id is checked raw, at pygemstone's HTTP boundary -------------
+
+    def _real_client(self, body):
+        """Our pygemstone client over a stubbed HTTP session answering ``body`` (a JSON text) to every PUT."""
+        session = _StubSession(body)
+        client = cloud._client_class()("me@example.com", "pw", session=session)
+
+        async def headers():
+            return {}
+
+        client._auth.bearer_headers = headers
+        return client, session
+
+    def _through_real_client(self, body):
+        """The fake's play and on/off answer what our real client returns for Gemstone's HTTP ``body``."""
+        client, session = self._real_client(body)
+        fake_play, fake_on = self.fake.play_pattern, self.fake.set_on_state
+
+        async def play_pattern(cid, pattern):
+            await fake_play(cid, pattern)
+            return await client.play_pattern(cid, pattern)
+
+        async def set_on_state(cid, on):
+            await fake_on(cid, on)
+            return await client.set_on_state(cid, on)
+
+        self.fake.play_pattern, self.fake.set_on_state = play_pattern, set_on_state
+        return session
+
+    NO_TX = tuple({"null": '{"data": {"txId": null}}', "missing": '{"data": {}}', "empty": '{"data": {"txId": ""}}',
+             "text None": '{"data": {"txId": "None"}}', "data null": '{"data": null}', "no body": "",
+             "blank": '{"data": {"txId": "  "}}', "number": '{"data": {"txId": 0}}'}.items())
+
+    def test_a_null_missing_empty_or_none_transaction_id_is_never_confirmed(self):
+        """pygemstone 0.3.0 turns ``txId: null`` into the text "None": the id is checked before that, so
+        a play or an on/off (Lights off tonight) whose reply carries no real id is only sent."""
+        h = self.keys["house"]
+        for name, body in self.NO_TX:
+            for control, value in (("gemstone_play", {"pattern": "p-ours"}), ("gemstone_dark_tonight", True)):
+                with self.subTest(reply=name, control=control):
+                    self.fake.play_pattern, self.fake.set_on_state = (type(self.fake).play_pattern.__get__(self.fake),
+                                                                      type(self.fake).set_on_state.__get__(self.fake))
+                    session = self._through_real_client(body)
+                    self.assertEqual(self.send(h, control, value), ("dispatched", None))
+                    self.assertEqual([c[0] for c in session.calls], ["PUT"])
+                    self.assertIn("/deviceControl/", session.calls[0][1])
+
+    def test_a_real_transaction_id_through_the_client_is_confirmed(self):
+        """Positive control for the test above: the same path with an id is Confirmed."""
+        session = self._through_real_client('{"data": {"txId": "8f2c-1"}}')
+        self.assertEqual(self.send(self.keys["house"], "gemstone_play", {"pattern": "p-ours"}), ("confirmed", None))
+        self.assertTrue(session.calls[0][1].endswith("/deviceControl/play/pattern"))
+
+    def test_our_client_answers_the_raw_checked_id_where_pygemstone_answers_none(self):
+        from pygemstone import GemstoneClient
+        from pygemstone.models import Pattern
+
+        pattern = Pattern.from_api(self.fake.states["house"]["pattern"])
+        for name, body in self.NO_TX:
+            with self.subTest(reply=name):
+                ours, _ = self._real_client(body)
+                self.assertEqual(asyncio.run(ours.play_pattern("house", pattern)), "")
+                self.assertEqual(asyncio.run(ours.set_on_state("house", False)), "")
+        ours, _ = self._real_client('{"data": {"txId": " 8f2c-1 "}}')
+        self.assertEqual(asyncio.run(ours.set_on_state("house", False)), "8f2c-1")
+        # Why the wrapper exists: the library's own answer for a null id looks like an id.
+        plain, _ = self._real_client('{"data": {"txId": null}}')
+        plain.__class__ = GemstoneClient
+        self.assertEqual(asyncio.run(plain.set_on_state("house", False)), "None")
+
+    def test_the_connector_logs_in_with_the_checked_client(self):
+        from pygemstone import GemstoneClient
+
+        async def login(self):
+            return None
+
+        async def go():
+            with patch.object(GemstoneClient, "login", login):
+                c = await cloud._default_factory("me@example.com", "pw")
+            try:
+                return type(c)
+            finally:
+                await cloud._close_client(c)
+
+        cls = asyncio.run(go())
+        self.assertTrue(issubclass(cls, GemstoneClient))
+        self.assertEqual(cls.set_on_state.__qualname__.split(".")[-2], "AckClient")
+        self.assertEqual(cls.play_pattern.__qualname__.split(".")[-2], "AckClient")
 
     def test_local_only_effects_are_never_confirmed(self):
         """Keep On, and ending Lights off tonight, change only the connector's own state (send.take): Gemstone

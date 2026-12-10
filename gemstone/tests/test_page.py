@@ -282,6 +282,52 @@ class TonightPageTests(ConnectorCase):
         page.wait_for_function("() => /back to/.test(document.getElementById('gs-toast-text').textContent)",
                                timeout=30000)
 
+    # -- r2 #2: a preview undo says the house is back only when every light came back ----------------
+
+    def _undo_with_tub(self, answer):
+        """Show a design on both lights, then leave: the House's undo comes back, the Hot Tub's gets ``answer``."""
+        tub = self.keys["tub"]
+
+        def rewrite(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            if rec.get("key") == tub and rec.get("control") == "gemstone_undo":
+                return dict(j, **answer)
+            return j
+
+        page = self.open()
+        page.evaluate("() => { location.hash = '#create'; }")
+        page.wait_for_selector("#c-show", state="visible")
+        page.click("#c-show")
+        page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
+        page.wait_for_timeout(1500)
+        self.rewrite = rewrite
+        page.evaluate("() => { location.hash = '#tonight'; }")
+        self.wait(page, "() => { const t = document.getElementById('gs-toast');"
+                        " return !t.hidden && /Not sent|Not confirmed|back to/.test(t.textContent); }")
+        page.wait_for_timeout(1500)  # nothing later replaces it
+        self.assertEqual(self.posts.count("gemstone_undo"), 2, self.answers)
+        return page.evaluate(TOAST), page.evaluate("() => document.getElementById('gs-toast').className")
+
+    def test_a_partial_undo_says_not_sent_never_the_house_is_back(self):
+        text, cls = self._undo_with_tub({"state": "refused", "reason": "busy", "final": True})
+        self.assertNotIn("back to", text)
+        self.assertTrue(text.endswith("Not sentTry again."), text)  # head, then its second line
+        self.assertEqual(cls, "g-toast err")
+
+    def test_an_undo_one_light_did_not_confirm_says_not_confirmed_in_amber(self):
+        text, cls = self._undo_with_tub({"state": "timed_out", "final": True,
+                                         "text": {"words": "Not confirmed", "detail": "Check the lights"}})
+        self.assertNotIn("back to", text)
+        self.assertTrue(text.endswith("Not confirmedThe lights may not have changed. Check them, then try again."),
+                        text)
+        self.assertEqual(cls, "g-toast warn")
+
+    def test_an_undo_both_lights_came_back_says_the_house_is_back(self):
+        """Negative control for the two above: the same two-light undo, both acknowledged."""
+        text, cls = self._undo_with_tub({})
+        self.assertIn("The house is back to", text)
+        self.assertEqual(cls, "g-toast")
+
     # -- r1 #4: every light refused because control is paused --------------------------------------
 
     def test_paused_says_the_p1_words_for_guests_and_admins(self):

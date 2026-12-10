@@ -137,9 +137,10 @@ def write(fn, *, invalidate=(), cid=None, label=None, ack=None):
 
 
 def has_tx(reply) -> bool:
-    """``deviceControl`` (play, on/off): Gemstone acknowledges with a transaction id. pygemstone answers
-    ``""`` when the reply had none (``data`` missing or empty): sent, but not acknowledged."""
-    return isinstance(reply, str) and bool(reply.strip())
+    """``deviceControl`` (play, on/off): Gemstone acknowledges with a transaction id. The client answers
+    :func:`cloud.tx_id` (``""`` when the reply had none, was null or blank): sent, but not acknowledged.
+    The text ``"None"``/``"null"`` (what an unchecked ``str(None)`` gives) is never an id either."""
+    return isinstance(reply, str) and reply.strip().lower() not in ("", "none", "null")
 
 
 def landed(reply) -> bool:

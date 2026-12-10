@@ -127,9 +127,43 @@ def account_hash(current=None) -> str:
     return hashlib.sha256(str(email or "").strip().lower().encode()).hexdigest()[:16]
 
 
+def tx_id(payload) -> str:
+    """The ``deviceControl`` transaction id in a raw reply, checked before anything turns it into text.
+
+    Gemstone acknowledges a play or an on/off with ``data.txId``. pygemstone 0.3.0 returns
+    ``str(data.get("txId", ""))``, so a JSON ``null`` becomes the text ``"None"`` and looks like an id.
+    Only a non-blank string is an acknowledgment; ``null``, missing, empty, non-strings and the text
+    ``"None"``/``"null"`` give ``""`` (sent, never acknowledged).
+    """
+    data = payload.get("data") if isinstance(payload, dict) else None
+    tx = data.get("txId") if isinstance(data, dict) else None
+    if not isinstance(tx, str):
+        return ""
+    tx = tx.strip()
+    return "" if tx.lower() in ("", "none", "null") else tx
+
+
+def _client_class():
+    """pygemstone's client with play and on/off answering the raw-checked :func:`tx_id` (our side, no patching)."""
+    from pygemstone import GemstoneClient
+
+    class AckClient(GemstoneClient):
+        async def set_on_state(self, device_or_group_id: str, on: bool) -> str:
+            return tx_id(await self._put("/deviceControl/onState", params={"deviceOrGroupId": device_or_group_id},
+                                         json_body={"onState": bool(on)}))
+
+        async def play_pattern(self, device_or_group_id: str, pattern) -> str:
+            return tx_id(await self._put("/deviceControl/play/pattern",
+                                         params={"deviceOrGroupId": device_or_group_id},
+                                         json_body={"pattern": pattern.to_api()}))
+
+    return AckClient
+
+
 async def _default_factory(email: str, password: str):
     import aiohttp
-    from pygemstone import GemstoneClient
+
+    GemstoneClient = _client_class()
 
     # trust_env so the container's egress proxy (HTTPS_PROXY) is used.
     session = aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=30))
