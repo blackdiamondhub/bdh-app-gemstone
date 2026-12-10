@@ -236,6 +236,13 @@ test('resultPill: the agreed words, and never a reason code', () => {
   assert.deepEqual(core.resultPill('unconfirmed'),
     { pill: 'Not confirmed', line: 'The lights may not have changed. Check them, then try again.', tone: 'warn' });
   assert.deepEqual(core.resultPill('notsent'), { pill: 'Not sent', line: 'Try again.', tone: 'err' });
+  // UX B1: Gemstone's acknowledgment is outlined and says who (with the time on the wall); a final Sent is
+  // neutral and says to check.
+  assert.deepEqual(core.resultPill('confirmed', 'Playing Sunset', '6:11 PM'),
+    { pill: 'Playing Sunset', line: 'Confirmed by Gemstone Lights \u00b7 6:11 PM', tone: 'conf' });
+  assert.deepEqual(core.resultPill('confirmed', 'Playing Sunset'),
+    { pill: 'Playing Sunset', line: 'Confirmed by Gemstone Lights', tone: 'conf' });
+  assert.deepEqual(core.resultPill('sent'), { pill: 'Sent', line: 'Check the lights to be sure.', tone: 'sent' });
   for (const phase of ['accepted', 'dispatched', 'unconfirmed', 'notsent', 'connector_changed', undefined]) {
     const r = core.resultPill(phase);
     assert.ok(!/_/.test(r.pill + r.line), 'no reason codes on screen: ' + phase);
@@ -320,9 +327,10 @@ test('the page: the hero shows only what was seen; the switch and slider stay wh
   // Play and on/off say it in the pill, not a toast.
   assert.ok(!/toast\(\[('Playing '|on \? 'Turning on ')/.test(js));
   const send = js.slice(js.indexOf('async function sendWant'), js.indexOf('async function play('));
-  // A light's state changes only once the hub saw that light change (and only that light's).
-  assert.match(send, /const seenIds = new Set\(res\.results\.filter\(\(x\) => x\.state === 'observed'\)/);
-  assert.match(send, /if \(seenIds\.has\(String\(c\.id\)\)\) c\.state =/);
+  // A light's state changes only once the hub saw that light change, or Gemstone confirmed it (final;
+  // UX B2), and only that light's.
+  assert.match(send, /const done = res\.results\.filter\(\(x\) => x\.state === 'observed' \|\| x\.state === 'confirmed'\);/);
+  assert.match(send, /if \(!seenIds\.has\(String\(c\.id\)\)\) return;/);
   assert.equal((send.match(/c\.state =/g) || []).length, 1);
   assert.match(send, /Core\.resultFor\(res\.results,/);
   // The hero reads the seen state; the switch reads the wanted one.
@@ -379,7 +387,8 @@ test('confirmed: the poller stops at once and the change is done (every class-C 
     const r = res.results[0];
     assert.deepEqual([r.ok, r.sent, r.unconfirmed, r.state], [true, false, false, 'confirmed'], control);
     assert.deepEqual(core.summarize(res.results), { level: 'ok', text: '' });
-    assert.equal(core.resultPhase(res.results), 'seen');
+    assert.equal(core.resultPhase(res.results), 'confirmed');
+    assert.equal(core.resultFor(res.results, 'Playing Sunset').tone, 'conf');
   }
 });
 
@@ -398,10 +407,10 @@ test('a final dispatched reads "Sent": final, not an error, and visibly not the 
   const r = res.results[0];
   assert.equal(d.seen.length, 2, 'stops on final: true');
   assert.deepEqual([r.ok, r.sent, r.unconfirmed, r.error], [false, true, false, undefined]);
-  assert.deepEqual(core.summarize(res.results), { level: 'sent', text: 'Sent to the lights.' });
+  assert.deepEqual(core.summarize(res.results), { level: 'sent', text: 'Sent. Check the lights to be sure.' });
   assert.equal(core.resultPhase(res.results), 'sent');
   const done = core.resultFor(res.results), waiting = core.resultPill('dispatched'), sending = core.resultPill('accepted');
-  assert.deepEqual(done, { pill: 'Sent', line: '', tone: 'sent' });
+  assert.deepEqual(done, { pill: 'Sent', line: 'Check the lights to be sure.', tone: 'sent' });
   // Visibly different from both pending pills: other words, and not the spinner's tone.
   for (const p of [waiting, sending]) {
     assert.notEqual(done.pill, p.pill);
@@ -422,7 +431,7 @@ test('a pending dispatched is never treated as the final "Sent"', async () => {
 test('mixed: one light confirmed and one only sent names both, amber/red never', () => {
   const H = { name: 'House', ok: true, state: 'confirmed' }, T = { name: 'Hot Tub', ok: false, sent: true };
   assert.deepEqual(core.resultFor([H, T]), { pill: 'Sent', line: 'Changed on House. Sent to Hot Tub.', tone: 'sent' });
-  assert.deepEqual(core.summarize([H, T]), { level: 'sent', text: 'Sent to the lights.' });
+  assert.deepEqual(core.summarize([H, T]), { level: 'sent', text: 'Sent. Check the lights to be sure.' });
   const bad = { name: 'Deck', ok: false };
   assert.equal(core.resultPhase([H, T, bad]), 'notsent');
 });
@@ -434,13 +443,65 @@ test('power and brightness still need the lights: observed is done, a bare final
   assert.equal(sent.results[0].ok, false);
 });
 
-test('the page: "Sent" has its own outlined style, and plan.js never says saved on a final dispatched', () => {
+test('the page: confirmed is outlined green, Sent neutral grey, observed solid; plan.js never says saved on Sent', () => {
   const fs = require('node:fs'), path = require('node:path');
   const css = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/gemstone.css'), 'utf8');
-  assert.match(css, /\.gs \.t-res\.sent b\{/);
-  assert.ok(!/\.t-res\.sent b:before\{[^}]*animation/.test(css), 'no spinner on the final pill');
+  const rule = (sel) => { const m = css.match(new RegExp(sel.replace(/[.:]/g, '\\$&') + '\\{([^}]*)\\}')); return m ? m[1] : ''; };
+  // Observed: the solid green fill. Confirmed: no fill, a green outline and an outlined check.
+  assert.match(rule('.gs .t-res.ok b'), /background:rgba\(31,140,66,\.92\)/);
+  assert.ok(!/rgba\(31,140,66/.test(rule('.gs .t-res.conf b')), 'confirmed is never the observed fill');
+  assert.match(rule('.gs .t-res.conf b'), /box-shadow:inset 0 0 0 2px #2fb35a/);
+  assert.match(rule('.gs .t-res.conf b:before'), /content:"\\2713"/);
+  assert.match(rule('.gs .t-res.conf b:before'), /box-shadow:inset/);
+  // Sent: neutral grey with an info mark, never green.
+  assert.ok(!/(31,140,66|2fb35a|5fd38a)/.test(rule('.gs .t-res.sent b') + rule('.gs .t-res.sent b:before')));
+  assert.match(rule('.gs .t-res.sent b:before'), /content:"i"/);
+  assert.ok(!/animation/.test(rule('.gs .t-res.sent b:before') + rule('.gs .t-res.conf b:before')), 'no spinner on a final pill');
   const plan = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/plan.js'), 'utf8');
-  assert.match(plan, /toast\(r\.sent \? 'Sent to the lights\.' : r\.final \? DONE\[value\.op\]/);
+  assert.match(plan, /toast\(r\.sent \? window\.GemstoneCore\.SENT_TEXT : r\.final \? DONE\[value\.op\]/);
   const js = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/gemstone.js'), 'utf8');
   assert.match(js, /if \(sum\.level === 'sent'\) toast\(sum\.text, false\);/);
+});// -- reviewer r1 #4: every light refused because control is paused --------------------------------------
+
+test('paused: the hub\'s P1 words (guest or admin), never "Try again."', () => {
+  const P = (name, detail) => ({ name, ok: false, state: 'refused', reason: 'paused', text: { words: 'Not sent', detail } });
+  const guest = 'Control is paused for now. Try again later.', admin = 'Control is paused for maintenance.';
+  assert.deepEqual(core.resultFor([P('House', guest), P('Hot Tub', guest)]), { pill: 'Not sent', line: guest, tone: 'err' });
+  assert.deepEqual(core.resultFor([P('House', admin)]), { pill: 'Not sent', line: admin, tone: 'err' });
+  // No hub text: the guest-safe words.
+  assert.equal(core.resultFor([P('House', '')]).line, core.PAUSED_LINE);
+  assert.equal(core.PAUSED_LINE, guest);
+  // Negative control: a mix with another refusal keeps the per-light line.
+  const other = { name: 'Hot Tub', ok: false, reason: 'not_bound' };
+  assert.equal(core.resultFor([P('House', guest), other]).line, 'Try again.');
+  assert.equal(core.resultFor([P('House', guest), { name: 'Hot Tub', ok: true, state: 'observed' }]).line,
+    'Changed on Hot Tub. Couldn\u2019t send to House. Try again.');
+});
+
+// -- UX B2: the hero holds a confirmed change until a later reading -----------------------------------
+
+test('applyHeld: a confirmed change stays on the hero until a reading taken after it', () => {
+  const pat = { id: 'p-sun', name: 'Sunset' };
+  const held = { house: { on: true, pattern: pat, at: 100 } };
+  // A cached read from before the confirmation (read_at 90): the confirmed pattern stays, and so does the hold.
+  const older = [{ id: 'house', state: { on: false, pattern: null, read_at: 90 } }, { id: 'tub', state: { on: false, read_at: 90 } }];
+  core.applyHeld(older, held);
+  assert.deepEqual([older[0].state.on, older[0].state.pattern], [true, pat]);
+  assert.deepEqual([older[1].state.on], [false], 'only the confirmed light');
+  assert.ok(held.house);
+  // A reading after it (read_at 110) says what the lights do now, and the hold is gone.
+  const newer = [{ id: 'house', state: { on: false, pattern: null, read_at: 110 } }];
+  core.applyHeld(newer, held);
+  assert.equal(newer[0].state.on, false);
+  assert.equal(held.house, undefined);
+});
+
+test('the page: confirmed updates the hero and holds it; Autopilot and undo keep a final Sent', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const js = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/gemstone.js'), 'utf8');
+  const auto = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/autopilot.js'), 'utf8');
+  assert.match(js, /if \(row\.confirmed\) HELD\[String\(c\.id\)\] = /);
+  assert.match(js, /Core\.applyHeld\(s\.controllers, HELD\);\s*S = s;/);
+  assert.match(auto, /if \(msg && !\(res && res\.sent\)\) toast\(msg\);/);
+  assert.match(js, /if \(told && sentOnly\) \{/);
 });

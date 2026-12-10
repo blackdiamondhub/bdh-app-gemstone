@@ -268,16 +268,113 @@ class Sdk067Tests(ConnectorCase):
         self.assertNotIn("power", write.CONFIRMS)
         self.assertNotIn("brightness_pct", write.CONFIRMS)
 
-    def test_a_class_c_action_gemstone_took_is_confirmed(self):
-        h, t = self.keys["house"], self.keys["tub"]
+    def test_a_class_c_action_gemstone_acknowledged_is_confirmed(self):
+        h = self.keys["house"]
         for key, control, value in (
             (h, "gemstone_play", {"pattern": "p-ours"}),
+            (h, "gemstone_play", {"color": "#00ff00", "name": "Green"}),
             (h, "gemstone_preview", {"spec": {"colors": ["#ff0000"], "animation": "chase"}}),
-            (t, "gemstone_dark_tonight", True),
-            (h, "gemstone_tonight", {"on_offset": -20, "off_time": "22:00"}),
         ):
             with self.subTest(control=control):
                 self.assertEqual(self.send(key, control, value), ("confirmed", None))
+
+    def test_a_schedule_edit_read_back_on_every_light_is_confirmed(self):
+        self.fake.seed_wife()
+        sched = core.schedules()[0]
+        self.assertEqual(self.send(self.keys["house"], "gemstone_timer_edit", {"op": "disable", "id": sched["id"]}),
+                         ("confirmed", None))
+        self.assertEqual(len(self.fake.ops("set_timer_enabled")), 2)
+
+    # -- reviewer r1 #1: Confirmed needs Gemstone's positive acknowledgment for every write ---------------
+
+    def test_a_play_reply_without_a_transaction_id_is_only_sent(self):
+        """pygemstone 0.3.0 answers "" for a 200 without ``data.txId``: sent, not acknowledged."""
+        self.fake.tx_reply = lambda op, cid: ""
+        for value in ({"pattern": "p-ours"}, {"color": "#00ff00", "name": "Green"}):
+            with self.subTest(value=value):
+                state, _ = self.send(self.keys["house"], "gemstone_play", value)
+                self.assertEqual(state, "dispatched")
+                self.assertTrue(self.sent())
+
+    def test_a_blank_or_non_string_reply_is_not_an_acknowledgment(self):
+        for reply in ("", "   ", None, 0, {"txId": "x"}):
+            self.assertFalse(send.has_tx(reply), reply)
+        self.assertTrue(send.has_tx("tx-1"))
+        for reply in (None, 1, "True", {}):
+            self.assertFalse(send.landed(reply), reply)
+        self.assertTrue(send.landed(True))
+
+    def test_local_only_effects_are_never_confirmed(self):
+        """Keep On, and ending Lights off tonight, change only the connector's own state (send.take): Gemstone
+        was never asked, so it can't have confirmed them."""
+        h = self.keys["house"]
+        for control, value in (("gemstone_keep_on", {"until": "23:00"}), ("gemstone_keep_on", {"until": ""}),
+                               ("gemstone_dark_tonight", False)):
+            with self.subTest(control=control, value=value):
+                self.assertEqual(self.send(h, control, value), ("dispatched", None))
+        self.assertEqual(self.sent(), [])
+
+    def test_lights_off_tonight_is_confirmed_only_with_the_off_acknowledged(self):
+        """Lights off tonight also turns the lights off (one deviceControl write): Confirmed only when
+        Gemstone answered that write with a transaction id."""
+        h = self.keys["house"]
+        self.fake.tx_reply = lambda op, cid: ""
+        self.assertEqual(self.send(h, "gemstone_dark_tonight", True), ("dispatched", None))
+        self.assertEqual([w[0] for w in self.sent()], ["on"])
+        self.fake.tx_reply = lambda op, cid: f"tx-{op}-{cid}"
+        self.assertEqual(self.send(h, "gemstone_dark_tonight", True), ("confirmed", None))
+
+    def test_autopilot_settings_have_no_acknowledgment_so_are_only_sent(self):
+        """``PUT /events/settings`` answers nothing pygemstone returns: sent, never confirmed."""
+        h = self.keys["house"]
+        self.assertEqual(self.send(h, "gemstone_tonight", {"on_offset": -20, "off_time": "22:00"}),
+                         ("dispatched", None))
+        self.assertEqual(self.send(h, "gemstone_autopilot", {"brightness": 50}), ("dispatched", None))
+        self.assertEqual(len(self.fake.ops("events_settings")), 2)
+
+    def test_a_guest_play_needs_the_vendor_acknowledgment_not_just_its_own_rule(self):
+        """A guest's play arms its off-time (local) and plays (vendor): the local half is no confirmation."""
+        h = self.keys["house"]
+        self.hub.share(h)
+        self.fake.tx_reply = lambda op, cid: ""
+        self.assertEqual(self.send(h, "gemstone_play", {"pattern": "p-ours"}, principal="guest")[0], "dispatched")
+        self.fake.tx_reply = lambda op, cid: "tx-ok"
+        self.assertEqual(self.send(h, "gemstone_play", {"pattern": "p-ours"}, principal="guest")[0], "confirmed")
+
+    def test_several_writes_confirm_only_when_every_one_is_acknowledged(self):
+        replies = iter(["tx-1", "", "tx-3"])
+        with cloud.operation():
+            with send.permitted(lambda: None, writes=None) as some:
+                send.write(lambda c: c.set_on_state("house", True), cid="house", ack=lambda r: bool(next(replies)))
+                send.write(lambda c: c.set_on_state("tub", True), cid="tub", ack=lambda r: bool(next(replies)))
+            self.assertEqual((some.sent, some.acked, some.confirmed), (2, 1, False))
+            with send.permitted(lambda: None, writes=None) as every:
+                send.write(lambda c: c.set_on_state("house", False), cid="house", ack=send.has_tx)
+                send.write(lambda c: c.set_on_state("tub", False), cid="tub", ack=send.has_tx)
+            self.assertEqual((every.sent, every.acked, every.confirmed), (2, 2, True))
+            with send.permitted(lambda: None, writes=None) as unchecked:
+                send.write(lambda c: c.set_on_state("house", True), cid="house")  # no ack checker
+            self.assertFalse(unchecked.confirmed)
+            with send.permitted(lambda: None) as local:
+                send.take()
+            self.assertEqual((local.passed, local.confirmed), (True, False))
+
+    def test_a_schedule_edit_that_stops_partway_is_never_confirmed(self):
+        self.fake.seed_wife()
+        sched = core.schedules()[0]
+        real = self.fake.set_timer_enabled
+        calls = []
+
+        async def second_fails(cid, tid, enabled):
+            calls.append(cid)
+            if len(calls) == 2:
+                raise ConnectionResetError("reply lost")
+            return await real(cid, tid, enabled)
+
+        self.fake.set_timer_enabled = second_fails
+        state, _ = self.send(self.keys["house"], "gemstone_timer_edit", {"op": "disable", "id": sched["id"]})
+        self.assertNotEqual(state, "confirmed")
+        self.assertEqual(len(calls), 2)
 
     def test_power_waits_for_the_lights_it_is_never_confirmed_by_the_app(self):
         answers = []
@@ -361,7 +458,7 @@ class Sdk067Tests(ConnectorCase):
         r = self.post_command("gemstone_play", value, t)
         self.assertEqual(r.status_code, 200, r.content)
         self.assertEqual((r.json()["state"], r.json()["text"]["words"]), ("confirmed", "Done"))
-        self.assertEqual(r.json()["text"]["detail"], "Confirmed by Gemstone")
+        self.assertEqual(r.json()["text"]["detail"], "Confirmed by Gemstone Lights")
 
     def test_the_view_refuses_a_ticket_from_another_visitor(self):
         value = {"pattern": "p-ours"}
@@ -653,8 +750,8 @@ class NegativeControlTests(ConnectorCase):
         keys = self.connect("house")
         self.fake.writes.clear()
 
-        def unguarded(fn, *, invalidate=(), **kw):
-            return cloud.write(fn, invalidate=invalidate, **kw)  # skips send's permit
+        def unguarded(fn, *, invalidate=(), ack=None, **kw):
+            return cloud.write(fn, invalidate=invalidate, **kw)  # skips send's permit (and its ack count)
 
         with patch.object(send, "write", unguarded), self.assertRaises(AssertionError) as cm:
             self.send(keys["house"], "power", False)

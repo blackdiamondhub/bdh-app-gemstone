@@ -48,11 +48,13 @@
       try {
         // A hub command to one connected controller; then read back what Gemstone saved.
         if (!window.GemstoneCmd) throw new Error('Waiting to connect');
-        await window.GemstoneCmd.anchor('gemstone_autopilot', body);
+        const res = await window.GemstoneCmd.anchor('gemstone_autopilot', body);
         const r = await fetch(API, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
         const j = r.ok ? await r.json() : {};
         if (j.settings) A = j.settings;
-        if (msg) toast(msg);
+        // Only "Sent" (Gemstone didn't say it applied): the toast already says so; "Autopilot on" would
+        // claim more than anyone knows.
+        if (msg && !(res && res.sent)) toast(msg);
       } catch (e) {
         A = before;
         toast(e.message === 'Failed to fetch' ? "Can't reach the hub" : e.message, true);

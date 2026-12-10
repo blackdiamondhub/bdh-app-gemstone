@@ -1,0 +1,286 @@
+"""The Tonight page's own handlers in a real browser (SDK 0.67 results; UX B1/B2, reviewer r1 #3/#4).
+
+The real page, state and command views run in this test's Django (the ``FakeAppliances`` hub and the fake
+Gemstone cloud of :class:`ConnectorCase`). Playwright routes every request to ``http://gs.test`` through the
+Django test client, so the page talks to the same in-process views the connector tests use; ``bdh.ticket``
+is the fake hub's (the shell isn't here). Run with ``GEMSTONE_BROWSER_TESTS=1`` and Playwright's Chromium
+installed (the browser test image); skipped otherwise.
+"""
+
+import asyncio
+import json
+import mimetypes
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock, skipUnless
+from urllib.parse import urlsplit
+
+from bdh_sdk import appliances as ap
+from django.conf import settings
+from django.contrib.staticfiles import finders
+from django.test import tag
+from django.urls import reverse
+
+from gemstone import views
+
+from .test_connector import ConnectorCase, cloud, worker
+
+BASE = "http://gs.test"
+_067 = "confirmed" in getattr(ap, "STATES", ())
+PILL = "() => { const e = document.getElementById('t-res'); return e.hidden ? null : " \
+       "{ tone: e.className, pill: e.querySelector('b').textContent, line: e.querySelector('span').textContent }; }"
+TOAST = "() => { const t = document.getElementById('gs-toast'); return t.hidden ? null : " \
+        "document.getElementById('gs-toast-text').textContent; }"
+
+
+@tag("browser")
+@skipUnless(os.environ.get("GEMSTONE_BROWSER_TESTS") == "1", "Run in the browser test image.")
+@skipUnless(_067, "SDK 0.67 results (confirmed, final dispatched)")
+class TonightPageTests(ConnectorCase):
+    def setUp(self):
+        super().setUp()
+        os.environ.setdefault("DJANGO_ALLOW_ASYNC_UNSAFE", "true")
+        self.keys = self.connect("house", "tub")
+        self.admin = True
+        p = mock.patch.object(views, "is_admin", lambda request: self.admin)
+        p.start()
+        self.addCleanup(p.stop)
+        # ``rewrite(data)`` changes each command answer before the page sees it (e.g. an older hub's final
+        # dispatched); None leaves the real answer.
+        self.rewrite = None
+        self.rewrite_state = None  # ``fn(state_json)`` changes each /api/state/ answer in place
+        self.state_gets = 0
+        self.posts = []
+        self.close_on_poll = False  # each status poll runs the hub past the confirm window (sweep)
+        self.answers = []  # (method, path tail, status, body) of each command call, for failure messages
+        from playwright.sync_api import sync_playwright
+        self.pw = sync_playwright().start()
+        self.addCleanup(self.pw.stop)
+        self.browser = self.pw.chromium.launch(args=["--no-sandbox"])
+        self.addCleanup(self.browser.close)
+        self.errors = []
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+        super().tearDown()
+
+    # -- plumbing ------------------------------------------------------------------------------------
+
+    def _handle(self, route):
+        req = route.request
+        if not req.url.startswith(BASE):
+            return route.abort()
+        u = urlsplit(req.url)
+        if u.path.startswith(settings.STATIC_URL):
+            found = finders.find(u.path[len(settings.STATIC_URL):])
+            if not found:
+                return route.fulfill(status=404, body="")
+            with open(found, "rb") as f:
+                return route.fulfill(status=200, body=f.read(),
+                                     headers={"content-type": mimetypes.guess_type(found)[0] or "text/plain"})
+        full = u.path + (f"?{u.query}" if u.query else "")
+        real_run = asyncio.run
+
+        def run_off_loop(coro, **kw):  # the fake cloud's calls, off Playwright's running loop
+            with ThreadPoolExecutor(1) as pool:
+                return pool.submit(real_run, coro, **kw).result()
+
+        cmd = reverse("gemstone_command")
+        with mock.patch("asyncio.run", run_off_loop):
+            if req.method == "GET" and u.path.startswith(cmd) and u.path != cmd:
+                # The connector's next poll: Gemstone is asked again and reports what the lights show.
+                cloud.forget()
+                with cloud.operation():
+                    worker.sync_once()
+                if self.close_on_poll:
+                    # The hub's window for a control with no sensor runs out: a final dispatched ("Sent").
+                    self.hub.advance(600)
+                    self.hub.sweep()
+            if req.method == "POST":
+                body = json.loads(req.post_data_buffer or b"{}") if u.path == cmd else {}
+                if body:
+                    self.posts.append(body.get("control"))
+                r = self.client.generic("POST", full, req.post_data_buffer or b"",
+                                        content_type=req.headers.get("content-type", "application/json"))
+            else:
+                r = self.client.get(full)
+        data = b"".join(r.streaming_content) if getattr(r, "streaming", False) else r.content
+        if u.path.startswith(cmd):
+            self.answers.append((req.method, u.path[len(cmd):], r.status_code, data[:300]))
+        if u.path == reverse("gemstone_state") and r.status_code == 200:
+            self.state_gets += 1
+            if self.rewrite_state:
+                j = json.loads(data)
+                self.rewrite_state(j)
+                data = json.dumps(j).encode()
+        if self.rewrite and u.path.startswith(cmd) and r.status_code == 200:
+            j = json.loads(data)
+            if j.get("command_id"):
+                data = json.dumps(self.rewrite(j)).encode()
+        route.fulfill(status=r.status_code, body=data, headers={"content-type": r.get("Content-Type", "text/html")})
+
+    def _ticket(self, req):
+        return {"ticket": str(self.hub.ticket(req["key"], req["control"], req["value"],
+                                              request_id=req.get("request_id")))}
+
+    def open(self, w=1920, h=1080):
+        ctx = self.browser.new_context(viewport={"width": w, "height": h})
+        self.addCleanup(ctx.close)
+        page = ctx.new_page()
+        page.on("pageerror", lambda e: self.errors.append(str(e)))
+        page.route("**/*", self._handle)
+        page.expose_function("pyTicket", self._ticket)
+        page.goto(BASE + reverse("gemstone_index"), wait_until="domcontentloaded")
+        page.wait_for_function("document.querySelectorAll('#t-grid > *').length > 0", timeout=20000)
+        page.evaluate("() => { window.bdh = window.bdh || {}; window.bdh.ticket = (r) => window.pyTicket(r); }")
+        page.wait_for_timeout(300)
+        return page
+
+    def wait(self, page, js, timeout=30000):
+        """``page.wait_for_function``; on a timeout the failure says what the toast and pill showed."""
+        from playwright.sync_api import TimeoutError as PwTimeout
+        try:
+            page.wait_for_function(js, timeout=timeout)
+        except PwTimeout:
+            self.fail(f"timed out on {js[:80]!r}; toast={page.evaluate(TOAST)!r} pill={page.evaluate(PILL)!r}"
+                      f" posts={self.posts} errors={self.errors} answers={self.answers[-6:]}")
+
+    def final_pill(self, page):
+        page.wait_for_function("() => { const e = document.getElementById('t-res');"
+                               " return !e.hidden && !e.classList.contains('busy'); }", timeout=30000)
+        return page.evaluate(PILL)
+
+    def play_first(self, page):
+        """Tap the first pattern card: the lights are on (the fake's default), so it plays (gemstone_play)."""
+        name = page.evaluate("() => document.querySelector('#t-grid .g-card .nm, #t-grid .g-card').textContent.trim()")
+        page.evaluate("() => document.querySelector('#t-grid .g-card').click()")
+        return name
+
+    @staticmethod
+    def sent_final(j):
+        return dict(j, **views.result(ap.CommandResult(j["command_id"], "dispatched", None, ended=True), admin=True))
+
+    # -- B1/B2: Play ---------------------------------------------------------------------------------
+
+    def test_a_confirmed_play_is_outlined_says_who_and_updates_the_hero_at_once(self):
+        page = self.open(1920, 1080)
+        before = page.inner_text("#t-name")
+        self.play_first(page)
+        r = self.final_pill(page)
+        self.assertEqual(r["tone"], "t-res conf")
+        self.assertTrue(r["pill"].startswith("Playing "), r)
+        self.assertRegex(r["line"], r"^Confirmed by Gemstone Lights \u00b7 \d{1,2}(:\d\d)? (AM|PM)$")
+        # B2: the hero shows the confirmed pattern now (final), not what the lights were last read as.
+        hero = page.inner_text("#t-name")
+        self.assertEqual("Playing " + hero, r["pill"])
+        self.assertNotEqual(hero, before)
+        # Visibly a vendor confirmation, not a reading: outlined, not the solid green fill.
+        fill = page.evaluate("() => getComputedStyle(document.querySelector('#t-res b')).backgroundColor")
+        self.assertNotEqual(fill, "rgba(31, 140, 66, 0.92)")
+        self.assertEqual(set(self.posts), {"gemstone_play"})  # one per selected light
+
+    def test_a_confirmed_play_on_a_phone_has_no_time_and_the_taller_hero(self):
+        page = self.open(390, 844)
+        self.play_first(page)
+        r = self.final_pill(page)
+        self.assertEqual((r["tone"], r["line"]), ("t-res conf", "Confirmed by Gemstone Lights"))
+        self.assertEqual(page.evaluate("() => document.getElementById('t-hero').getBoundingClientRect().height"), 262)
+
+    def test_a_later_reading_replaces_the_confirmed_hero_and_an_older_one_does_not(self):
+        page = self.open()
+        self.play_first(page)
+        self.final_pill(page)
+        hero = page.inner_text("#t-name")
+        self.assertNotEqual(hero, "Lights off")
+
+        # A read older than the confirmation (a cached copy from before it) still showing the lights off
+        # doesn't undo the confirmed hero (GemstoneCore.applyHeld).
+        def stale(j):
+            for c in j.get("controllers") or []:
+                c["state"] = dict(c.get("state") or {}, on=False, read_at=1.0)
+        self.rewrite_state = stale
+        gets = self.state_gets
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        deadline = time.monotonic() + 20
+        while self.state_gets <= gets and time.monotonic() < deadline:
+            page.wait_for_timeout(200)
+        self.assertGreater(self.state_gets, gets)
+        page.wait_for_timeout(300)
+        self.assertEqual(page.inner_text("#t-name"), hero)
+        self.rewrite_state = None
+
+        # Someone turns the lights off at the controller: the next reading (taken after the confirmation)
+        # says so.
+        self.fake.states["house"]["onState"] = False
+        self.fake.states["tub"]["onState"] = False
+        cloud.forget()
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_function("document.getElementById('t-name').textContent === 'Lights off'", timeout=30000)
+
+    def test_an_older_hubs_final_sent_is_neutral_and_never_moves_the_hero(self):
+        self.rewrite = self.sent_final
+        page = self.open()
+        before = page.inner_text("#t-name")
+        self.play_first(page)
+        r = self.final_pill(page)
+        self.assertEqual(r, {"tone": "t-res sent", "pill": "Sent", "line": "Check the lights to be sure."})
+        self.assertEqual(page.inner_text("#t-name"), before)
+
+    # -- r1 #3: Autopilot and Create's undo never overwrite a final Sent -----------------------------
+
+    def test_autopilot_only_sent_keeps_the_sent_toast(self):
+        self.close_on_poll = True
+        page = self.open()
+        page.evaluate("() => { location.hash = '#plan'; }")
+        page.wait_for_selector("#ap-on", state="visible", timeout=20000)
+        on = page.get_attribute("#ap-on", "aria-pressed")
+        page.click("#ap-on")
+        self.wait(page, f"() => !document.getElementById('gs-toast').hidden && "
+                        f"document.getElementById('ap-on').getAttribute('aria-pressed') !== '{on}'")
+        page.wait_for_timeout(800)  # the read-back after the command
+        self.assertEqual(page.evaluate(TOAST), "Sent. Check the lights to be sure.")
+        self.assertIn("gemstone_autopilot", self.posts)
+
+    def test_undo_only_sent_never_says_the_house_is_back(self):
+        page = self.open()
+        page.evaluate("() => { location.hash = '#create'; }")
+        page.wait_for_selector("#c-show", state="visible")
+        page.click("#c-show")
+        page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
+        page.wait_for_timeout(1500)
+        self.fake.tx_reply = lambda op, cid: ""  # Gemstone answers the undo without saying it applied
+        self.close_on_poll = True
+        page.evaluate("() => { location.hash = '#tonight'; }")
+        self.wait(page, "() => { const t = document.getElementById('gs-toast-text');"
+                        " return !document.getElementById('gs-toast').hidden && /Sent|back/.test(t.textContent); }")
+        page.wait_for_timeout(500)
+        text = page.evaluate(TOAST)
+        self.assertNotIn("back to", text)
+        self.assertIn("Sent. Check the lights to be sure.", text)
+        self.assertIn("gemstone_undo", self.posts)
+
+    def test_undo_gemstone_confirmed_says_the_house_is_back(self):
+        """Negative control: with Gemstone's acknowledgment the usual words stay."""
+        page = self.open()
+        page.evaluate("() => { location.hash = '#create'; }")
+        page.wait_for_selector("#c-show", state="visible")
+        page.click("#c-show")
+        page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
+        page.wait_for_timeout(1500)
+        page.evaluate("() => { location.hash = '#tonight'; }")
+        page.wait_for_function("() => /back to/.test(document.getElementById('gs-toast-text').textContent)",
+                               timeout=30000)
+
+    # -- r1 #4: every light refused because control is paused --------------------------------------
+
+    def test_paused_says_the_p1_words_for_guests_and_admins(self):
+        self.hub.paused = True
+        for admin, words in ((False, "Control is paused for now. Try again later."),
+                             (True, "Control is paused for maintenance.")):
+            with self.subTest(admin=admin):
+                self.admin = admin
+                page = self.open()
+                self.play_first(page)
+                r = self.final_pill(page)
+                self.assertEqual(r, {"tone": "t-res err", "pill": "Not sent", "line": words})

@@ -2,19 +2,31 @@
 
 ## 0.3.0b3
 
-- Built for SDK 0.67.0b1 and still runs on 0.66 (same floor, bdh-sdk>=0.66.0b3). On 0.67:
-  - every report carries sampled_at, the time Gemstone was asked for that state (it stays with
+- Built for SDK 0.67.0b1 and still runs on 0.66 (same floor, `bdh-sdk>=0.66.0b3`). On 0.67:
+  - every report carries `sampled_at`, the time Gemstone was asked for that state (it stays with
     the cached copy), so a power or brightness change settles as observed from a fresh reading;
-  - a play, preview, undo, keep-on, lights-off-tonight, Tonight, Autopilot or schedule change that
-    Gemstone took without an error is Confirmed ("Confirmed by Gemstone"); power and brightness
-    still wait for the lights;
-  - the page stops waiting on confirmed, and a final dispatched reads "Sent" (an outlined pill
-    with a tick), never the pending "Sent · Waiting for the lights…" spinner;
+  - Confirmed needs Gemstone's own acknowledgment of every write the command made: a transaction id
+    for a play, preview, undo or Lights off tonight's turn-off (pygemstone answers "" for a reply without
+    one), and a read-back for a schedule edit. Anything less is Accepted, which the hub ends as a final "Sent": a reply without a
+    transaction id, a schedule edit that stopped partway, Tonight and Autopilot settings (Gemstone's
+    answer to those carries nothing to check), and Keep On and ending Lights off tonight (they change
+    only the app's own rules; Gemstone is never asked). Power and brightness still wait for the lights;
+  - the Tonight pill: a reading of the lights is the solid green pill; Gemstone's confirmation is an
+    outlined green pill with an outlined tick and a second line, "Confirmed by Gemstone Lights" (plus
+    the time on the wall), and the hero shows the confirmed pattern at once until a later reading;
+    a final "Sent" is a neutral grey pill with an info mark, "Check the lights to be sure.", and moves
+    nothing. Autopilot's "Autopilot on" and Create's "The house is back to …" are shown only when
+    Gemstone confirmed it; after a final "Sent" the toast keeps saying "Sent";
   - while appliance control is paused, admins read "Control is paused for maintenance."; guests read
-    the SDK's "Control is paused for now. Try again later.".
-- The command ticket carries the page's signed visitor id (SDK 0.67 p.ticket(request)); nothing
+    the SDK's "Control is paused for now. Try again later.", on the Tonight pill too.
+- The command ticket carries the page's signed visitor id (SDK 0.67 `ap.ticket(request)`); nothing
   changes in the app.
-- CI runs against SDK v0.67.0b1 (sdk_ref).
+- On SDK 0.66 (the fallback): its CommandResult has no `final`, so a dispatched result the hub has
+  already ended is polled until the page's time is up and then reads "Not confirmed. Check the lights"
+  instead of "Sent". Nothing is sent twice. 0.66 hubs never return Confirmed.
+- Rollout: the hub's visitor-id gate merges only after SDK 0.67.0 final and stable Gemstone and
+  PetKit images built on it are installed at both sites.
+- CI runs against SDK v0.67.0b1 (`sdk_ref`).
 
 ## 0.3.0b2
 

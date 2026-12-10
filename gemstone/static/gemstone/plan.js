@@ -122,7 +122,7 @@
     try {
       const r = await window.GemstoneCmd.anchor('gemstone_timer_edit', value);
       // Done only when Gemstone said so (confirmed); a final "dispatched" was sent, not confirmed.
-      toast(r.sent ? 'Sent to the lights.' : r.final ? DONE[value.op] : DOING[value.op]);
+      toast(r.sent ? window.GemstoneCore.SENT_TEXT : r.final ? DONE[value.op] : DOING[value.op]);
       clearTimeout(pollT);
       pollT = setTimeout(() => { if (!$('v-plan').hidden) load(); }, r.final ? 0 : 4000);
       return true;

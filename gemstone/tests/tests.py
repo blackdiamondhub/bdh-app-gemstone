@@ -123,6 +123,9 @@ class FakeGemstone:
         self.delay = 0.0
         self.timers = {}
         self.pending = {}  # cid -> change the controller hasn't applied yet
+        # deviceControl replies: a transaction id, as Gemstone's; "" is what pygemstone returns for a 200
+        # without one (no ``data``/``txId``): sent, not acknowledged.
+        self.tx_reply = lambda op, cid: f"tx-{op}-{cid}-{len(self.writes)}"
 
     @staticmethod
     def _fp(folder, data, created, fav=False):
@@ -178,11 +181,13 @@ class FakeGemstone:
     async def set_on_state(self, cid, on):
         await self._write("on", cid, on)
         self.states[cid]["onState"] = on
+        return self.tx_reply("on", cid)
 
     async def play_pattern(self, cid, pattern):
         cloud_pattern_id(pattern.id)
         await self._write("play", cid, pattern.name)
         self.states[cid].update(onState=True, pattern=dict(pattern.to_api()))
+        return self.tx_reply("play", cid)
 
     async def save_folder(self, folder_id, body):
         await self._write("save_folder", folder_id, body["name"])

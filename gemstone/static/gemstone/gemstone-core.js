@@ -338,6 +338,9 @@
         row.ok = r.state === 'observed' || r.state === 'confirmed' ||
           // A newer change on the same control replaced it (a slider moved on): not an error.
           (r.state === 'failed' && r.reason === 'superseded');
+        // Gemstone said it applied it (a vendor confirmation, not a reading of the lights).
+        row.confirmed = r.state === 'confirmed';
+        row.at = r.at || null;
         // Sent, and that is the hub's final word (Gemstone's answer didn't say it applied): "Sent",
         // never the pending "Sent · Waiting for the lights…", and never an error.
         row.sent = !row.ok && r.state === 'dispatched' && r.final === true;
@@ -364,7 +367,7 @@
     const ok = results.filter((r) => r.ok), unk = results.filter((r) => !r.ok && r.unconfirmed);
     const bad = results.filter((r) => !r.ok && !r.unconfirmed && !r.sent);
     if (!bad.length && !unk.length) {
-      return results.some((r) => r.sent) ? { level: 'sent', text: 'Sent to the lights.' } : { level: 'ok', text: '' };
+      return results.some((r) => r.sent) ? { level: 'sent', text: SENT_TEXT } : { level: 'ok', text: '' };
     }
     if (bad.length) {
       const first = bad[0].error || 'Not changed';
@@ -385,11 +388,17 @@
     dispatched: { pill: 'Sent \u00b7 Waiting for the lights\u2026', line: '', tone: 'busy' },
     unconfirmed: { pill: 'Not confirmed', line: 'The lights may not have changed. Check them, then try again.', tone: 'warn' },
     notsent: { pill: 'Not sent', line: 'Try again.', tone: 'err' },
-    // Final: sent, and Gemstone's answer didn't say it applied. Not the pending pill's words or spinner.
-    sent: { pill: 'Sent', line: '', tone: 'sent' },
+    // Final: sent, and Gemstone's answer didn't say it applied (an older hub, or no acknowledgment).
+    // Neutral, never green: nobody saw the lights change. Not the pending pill's words or spinner.
+    sent: { pill: 'Sent', line: 'Check the lights to be sure.', tone: 'sent' },
   };
+  const SENT_TEXT = 'Sent. Check the lights to be sure.';
+  // Gemstone's own acknowledgment: final, but not a reading of the lights. ``time`` (the wall only)
+  // follows it: "Confirmed by Gemstone Lights · 6:11 PM".
+  const CONFIRMED_BY = 'Confirmed by Gemstone Lights';
+  const confirmedLine = (time) => CONFIRMED_BY + (time ? ' \u00b7 ' + time : '');
   // How long a final pill stays (ms), unless the next action replaces it. Pending ones stay.
-  const PILL_MS = { ok: 4000, sent: 4000, warn: 10000, err: 10000 };
+  const PILL_MS = { ok: 4000, conf: 6000, sent: 6000, warn: 10000, err: 10000 };
   // A hub command state while it's pending: 'accepted' until the hub has sent it, then 'dispatched'.
   const pendingPhase = (state) => (state === 'dispatched' || state === 'sending' ? 'dispatched' : 'accepted');
   // One change's pending phase over all its commands: it never goes back ("sent" for one light
@@ -398,15 +407,19 @@
     let at = 'accepted';
     return (state) => { if (pendingPhase(state) === 'dispatched') at = 'dispatched'; return at; };
   }
-  function resultPill(phase, seen) {
+  // ``phase`` 'seen': the lights were read back (solid green); 'confirmed': Gemstone acknowledged it
+  // (outlined green, the second line says who); ``time`` only on the wall.
+  function resultPill(phase, seen, time) {
     if (phase === 'seen') return { pill: seen || 'Done', line: '', tone: 'ok' };
+    if (phase === 'confirmed') return { pill: seen || 'Done', line: confirmedLine(time), tone: 'conf' };
     return Object.assign({}, PILL[phase] || PILL.notsent);
   }
   // One phase for a change sent to several lights, the worst outcome: "not sent" (red) if any
-  // wasn't sent, else "not confirmed" (amber) if any may not have changed, else 'seen' (green).
+  // wasn't sent, else "not confirmed" (amber) if any may not have changed, else "sent" (grey) if
+  // any was only sent, else 'confirmed' (outlined) if any was only acknowledged, else 'seen' (green).
   function resultPhase(results) {
     if (!results || !results.length) return 'notsent';
-    if (results.every((r) => r.ok)) return 'seen';
+    if (results.every((r) => r.ok)) return results.some((r) => r.confirmed) ? 'confirmed' : 'seen';
     if (results.some((r) => !r.ok && !r.unconfirmed && !r.sent)) return 'notsent';
     if (results.some((r) => r.unconfirmed)) return 'unconfirmed';
     return 'sent';
@@ -414,13 +427,19 @@
   // The pill for a change to several lights: the worst outcome's pill; when the lights didn't
   // all end the same way, the second line says which did what ("Changed on House. Couldn't send
   // to Hot Tub. Try again."). Names only, never a reason code.
-  function resultFor(results, seen) {
+  function resultFor(results, seen, time) {
     const phase = resultPhase(results);
-    const r = resultPill(phase, seen);
-    if (phase === 'seen') return r;
+    const r = resultPill(phase, seen, time);
+    if (phase === 'seen' || phase === 'confirmed') return r;
     const ok = results.filter((x) => x.ok), unk = results.filter((x) => !x.ok && x.unconfirmed);
     const bad = results.filter((x) => !x.ok && !x.unconfirmed && !x.sent);
     const sent = results.filter((x) => x.sent);
+    // Control is paused (P1): the hub's paused words (guest-safe, or the admin's), never "Try again."
+    if (!ok.length && !unk.length && !sent.length && bad.length && bad.every((x) => x.reason === 'paused')) {
+      const t = bad[0].text || {};
+      r.line = t.detail || PAUSED_LINE;
+      return r;
+    }
     // Every light the same: the plain words.
     if (!ok.length && !sent.length && !(unk.length && bad.length)) return r;
     if (!ok.length && !unk.length && !bad.length) return r;
@@ -469,7 +488,21 @@
   // The words for a state the lights were seen in.
   const seenWords = (on, pattern) => (on ? 'Playing ' + ((pattern && pattern.name) || 'the lights') : 'Lights off');
 
-  const api = { PILL, PILL_MS, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
+  // The guest-safe paused words (P1) when the hub's text is missing.
+  const PAUSED_LINE = 'Control is paused for now. Try again later.';
+  // The hero's state after a change Gemstone confirmed (it's final), until a later reading says
+  // otherwise: ``held`` = { cid: { on, pattern, at } } (``at`` the hub's time of the confirmation, s).
+  // A reading taken after it (``read_at``) replaces it; an older one (a cached read) doesn't.
+  function applyHeld(ctrls, held) {
+    (ctrls || []).forEach((c) => {
+      const hd = held[String(c.id)];
+      if (!hd) return;
+      const st = c.state || {};
+      if (st.read_at != null && hd.at != null && st.read_at > hd.at) { delete held[String(c.id)]; return; }
+      c.state = Object.assign({}, st, { on: hd.on }, hd.pattern ? { pattern: hd.pattern } : {});
+    });
+  }
+  const api = { PILL, PILL_MS, SENT_TEXT, CONFIRMED_BY, PAUSED_LINE, applyHeld, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
     dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;

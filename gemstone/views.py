@@ -177,7 +177,7 @@ PAUSED_ADMIN = "Control is paused for maintenance."
 
 def result(res, admin=False):
     """A :class:`~bdh_sdk.appliances.CommandResult` and the words the page shows for it."""
-    extra = {"final": res.final, "app": "Gemstone"} if _TEXT_067 else {}
+    extra = {"final": res.final, "app": "Gemstone Lights"} if _TEXT_067 else {}
     text = ap.result_text(res.state, res.reason, done="Done", waiting="Waiting for the lights",
                           unconfirmed="Check the lights", **extra).to_dict()
     if res.reason == "paused" and admin:

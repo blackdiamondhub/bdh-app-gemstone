@@ -76,13 +76,15 @@
     if (sum.level === 'fail') throw new Error(sum.text);
     if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true });
     if (sum.level === 'partial') toast(sum.text, true);
-    // Sent, and Gemstone didn't say it applied: say so, not "done" (the caller's own words follow only on 'ok').
+    // Sent, and Gemstone didn't say it applied: say so, not "done". Callers keep this toast: their own
+    // words ("Autopilot on", "The house is back…") follow only when it's not ``sent``.
     if (sum.level === 'sent') toast(sum.text, false);
     res.level = sum.level;
     return res;
   }
   // Account-wide changes (Autopilot, schedules) go to one connected controller, as one
-  // command. The Plan tab and the Autopilot card send theirs through this.
+  // command. The Plan tab and the Autopilot card send theirs through this. The result row has
+  // ``sent`` when the hub's final word was "Sent" (the toast already says so).
   async function cmdAnchor(control, value) {
     const a = Core.anchor(S.controllers);
     if (!a) throw new Error('Waiting to connect');
@@ -462,6 +464,8 @@
     try {
       const s = await api(url('state'));
       if (pending) return;
+      // A change Gemstone confirmed stays on the hero until a reading taken after it says otherwise.
+      Core.applyHeld(s.controllers, HELD);
       S = s;
       fixSel();
       checkTry();
@@ -473,6 +477,15 @@
   // spinner) while the change is out; the hero keeps what the lights were last seen doing until
   // they're seen to change. The pill says where the change is (GemstoneCore.resultPill).
   let W = null; // { ids, on, pattern }: sent, not yet seen
+  // { cid: { on, pattern, at } }: changes Gemstone confirmed, shown until a later reading (GemstoneCore.applyHeld).
+  const HELD = {};
+  // The confirmation's time follows "Confirmed by Gemstone Lights" on the wall, never on a phone.
+  const PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px)') : { matches: false };
+  function confirmedTime(results) {
+    if (PHONE.matches) return '';
+    const at = results.filter((x) => x.confirmed && x.at).map((x) => x.at)[0];
+    return fmtTime(at ? new Date(at * 1000) : new Date());
+  }
   let resTimer = null, resTok = 0;
   function showResult(r) {
     const el = $('t-res');
@@ -510,15 +523,23 @@
     let res = { results: [] };
     try { res = await Core.command(deps, S.controllers, me.ids, control, value); } catch (e) { /* not sent */ }
     pending--;
-    // Each light seen to change: now that's a fact for it. The others keep the last state they
-    // were seen in, so the hero and each light's card agree with what the lights showed.
-    const seenIds = new Set(res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)));
+    // Each light seen to change, or that Gemstone confirmed changed (final): now that's what it
+    // shows. The others keep the last state they were seen in, so the hero and each light's card
+    // agree with what the lights showed. A confirmed one is held until a later reading.
+    const done = res.results.filter((x) => x.state === 'observed' || x.state === 'confirmed');
+    const seenIds = new Set(done.map((x) => String(x.id)));
     list.forEach((c) => {
-      if (seenIds.has(String(c.id))) c.state = Object.assign({}, c.state, { on: me.on }, me.pattern ? { pattern: me.pattern } : {});
+      if (!seenIds.has(String(c.id))) return;
+      const was = c.state || {};
+      c.state = Object.assign({}, was, { on: me.on }, me.pattern ? { pattern: me.pattern } : {});
+      const row = done.find((x) => String(x.id) === String(c.id));
+      if (row.confirmed) HELD[String(c.id)] = { on: me.on, pattern: me.pattern || was.pattern || null, at: row.at };
+      else delete HELD[String(c.id)];
     });
     if (W === me) W = null;
     if (tok === resTok) {
-      const r = Core.resultFor(res.results, Core.seenWords(me.on, me.pattern || ((list[0] || {}).state || {}).pattern));
+      const r = Core.resultFor(res.results, Core.seenWords(me.on, me.pattern || ((list[0] || {}).state || {}).pattern),
+        confirmedTime(res.results));
       const shell = res.results.find((x) => x.code === 'no_shell');
       if (shell) r.line = shell.error; // outside the hub's page: say where to open it
       showResult(r);
@@ -1439,7 +1460,7 @@
         pending--;
         const seenIds = new Set(res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)));
         lit.forEach((c) => { if (seenIds.has(String(c.id)) && c.state.pattern) c.state.pattern.brightness = Math.round(pct * 255 / 100); });
-        if (tok === resTok) showResult(Core.resultFor(res.results, 'Brightness ' + pct + '%'));
+        if (tok === resTok) showResult(Core.resultFor(res.results, 'Brightness ' + pct + '%', confirmedTime(res.results)));
         if (!pending) refreshSoon(2000);
       }, 300);
     };
@@ -1600,18 +1621,25 @@
     clearTimeout(t.timer);
     clearTimeout(C.liveT);
     T = null;
+    // Only "Sent" back (Gemstone didn't say it applied): keep that toast, never "The house is back".
+    let sentOnly = false;
     if (revert) {
       const list = t.ids.map(ctrlById).filter(Boolean);
       t.before.forEach(([c, st]) => { c.state = st; });
       renderView();
       pending++;
       try {
-        if (t.undo) await cmd(t.ids, 'gemstone_undo', { of: t.undo });
-        else if (!t.prevOn && list.length) await cmd(t.ids, 'power', false);
-      } catch (e) { fail(e); }
+        let r = null;
+        if (t.undo) r = await cmd(t.ids, 'gemstone_undo', { of: t.undo });
+        else if (!t.prevOn && list.length) r = await cmd(t.ids, 'power', false);
+        sentOnly = !!r && r.level === 'sent';
+      } catch (e) { fail(e); told = false; }
       finally { pending--; if (!pending) refreshSoon(2000); }
     } else renderView();
-    if (told) {
+    if (told && sentOnly) {
+      toast([C.dirty || C.id ? 'Your design was saved. ' : '', Core.SENT_TEXT],
+        false, { label: 'Show it again', onTap: () => { if (view !== 'create') location.hash = '#create'; startTry(); } });
+    } else if (told) {
       toast([C.dirty || C.id ? 'Your design was saved. ' : '', 'The house is back to ', { b: t.prevOn ? t.prevName : 'off' }, '.'],
         false, { label: 'Show it again', onTap: () => { if (view !== 'create') location.hash = '#create'; startTry(); } });
     }

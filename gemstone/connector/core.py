@@ -376,7 +376,9 @@ def state(cid: str) -> dict:
 
 def public_state(cid: str) -> dict:
     s = state(cid)
-    return {"on": s["on"], "pattern": s["pattern"]}
+    # ``read_at``: when Gemstone was asked, so the page knows a reading is newer than a change Gemstone
+    # confirmed (and replaces it) or older (a cached copy, and doesn't).
+    return {"on": s["on"], "pattern": s["pattern"], "read_at": s.get("read_at")}
 
 
 async def _all_folder_patterns(client) -> list:
