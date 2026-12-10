@@ -29,7 +29,7 @@
   instead of "Sent". Nothing is sent twice. 0.66 hubs never return Confirmed.
 - Rollout: the hub's visitor-id gate merges only after SDK 0.67.0 final and stable Gemstone and
   PetKit images built on it are installed at both sites.
-- CI runs against SDK v0.67.0b1 (`sdk_ref`).
+- CI runs against SDK v0.67.0b2 (`sdk_ref`), so the observed-power tests run there.
 
 ## 0.3.0b2
 
