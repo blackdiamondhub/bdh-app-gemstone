@@ -28,8 +28,8 @@
     return mm ? hh + ':' + String(mm).padStart(2, '0') + ' ' + ap : hh + ' ' + ap;
   }
   const hhmm = (d) => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-  let toastT = null;
   // ``text`` a string, or [head, line] (a bold head and a second line). ``err``: true = red, 'warn' = amber.
+  // How long it stays and the tap/hold rules: GemstoneCore.showToast (one timer for the page's toast).
   function toast(text, err) {
     const t = $('gs-toast'), tx = $('gs-toast-text');
     tx.textContent = '';
@@ -40,9 +40,10 @@
     t.classList.toggle('err', !!err && err !== 'warn');
     t.classList.toggle('warn', err === 'warn');
     t.classList.remove('sent');
-    t.hidden = false;
-    clearTimeout(toastT);
-    toastT = setTimeout(() => { t.hidden = true; }, 4000);
+    const act = $('gs-toast-act');
+    if (act) act.hidden = true;
+    const C = window.GemstoneCore;
+    C.showToast(t, C.TOAST_MS[err ? (err === 'warn' ? 'warn' : 'err') : Array.isArray(text) ? 'sent' : 'ok']);
   }
 
   // A save that failed, in the page's words (UX), never the hub's text: amber "Not confirmed" when it

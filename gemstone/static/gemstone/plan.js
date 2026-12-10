@@ -31,7 +31,6 @@
     if (!r.ok) throw new Error(j.error || ('Something went wrong (' + r.status + ')'));
     return j;
   }
-  let toastT = null;
   function toast(text, err) {
     const t = $('gs-toast');
     if (!t) return;
@@ -39,9 +38,11 @@
     const act = $('gs-toast-act');
     if (act) act.hidden = true;
     t.classList.toggle('err', !!err);
-    t.hidden = false;
-    clearTimeout(toastT);
-    toastT = setTimeout(() => { t.hidden = true; }, err ? 6000 : 3000);
+    t.classList.remove('warn', 'sent');  // a grey Sent or amber toast before it
+    // How long it stays and the tap/hold rules: GemstoneCore.showToast. "Sent. Check the lights…" has
+    // something to act on: the Sent time.
+    const C = window.GemstoneCore;
+    C.showToast(t, C.TOAST_MS[err ? 'err' : text === C.SENT_TEXT ? 'sent' : 'ok']);
   }
 
   // ------------------------------------------------------------ formatting

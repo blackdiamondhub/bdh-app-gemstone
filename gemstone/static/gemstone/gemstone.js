@@ -104,7 +104,6 @@
   const pretty = (name) => name.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
 
   // ------------------------------------------------------------ toast + popover
-  let toastTimer = null;
   // ``action`` = { label, onTap } adds a button (e.g. "Show it again") and keeps the toast up longer.
   // ``err``: true = red (not sent), 'warn' = amber (not confirmed: it may have changed).
   function toast(parts, err, action) {
@@ -121,9 +120,10 @@
     b.hidden = !action;
     b.onclick = action ? () => { t.hidden = true; action.onTap(); } : null;
     if (action) b.textContent = action.label;
-    t.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.hidden = true; }, action ? 8000 : 4000);
+    // How long it stays (UX): failures 10 s; "Sent" with what to check, or a toast with a button to act
+    // on, 8 s; a one-line success 4 s. A tap closes it; a finger or pointer on it holds it.
+    const kind = err && err !== 'sent' ? (err === 'warn' ? 'warn' : 'err') : err === 'sent' || action ? 'sent' : 'ok';
+    Core.showToast(t, Core.TOAST_MS[kind]);
   }
   // "Not confirmed" isn't a failure (it may have changed): no red.
   const fail = (e) => toast(e.message || String(e), !(e && e.unconfirmed));
@@ -1111,7 +1111,9 @@
       at = body.off_time;
       what = 'Lights go off at ' + fmt(at);
     }
-    const check = Core.checkLightsAt(at, hhmm(new Date()), fmt);
+    let check = Core.checkLightsAt(at, hhmm(new Date()), fmt);
+    // Staying off once tonight's on time has passed (UX): the lights should be off already.
+    if (body.dark && Core.stayOffPassed(at, hhmm(new Date()))) check = 'Check that the lights are off now.';
     // The phone: "Sent" / "Check the lights at 9 PM." (no room for the rest).
     toast(PHONE.matches ? [{ b: 'Sent' }, { line: check }]
       : [{ b: 'Sent' }, ' \u00b7 ' + what, { line: Core.NO_SCHED_ACK + check }], 'sent');

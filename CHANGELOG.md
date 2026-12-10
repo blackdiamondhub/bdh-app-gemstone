@@ -45,6 +45,18 @@
     holds for a second play, power or brightness tap while the first is out. A change the hub
     superseded (a newer one replaced it, here or elsewhere) is never a success: no toast, no pill, no
     state written; the next reading shows what won;
+  - a change that reached only some of the lights is never a success for all of them: a light a newer
+    change replaced, next to one that answered, counts as not changed, so Lights off tonight, a play,
+    power, brightness or an undo with one light confirmed and the other replaced reads red "Not sent"
+    with the partial line ("Changed on House. Couldn’t send to Hot Tub. Try again."; an undo: "Try
+    again.") and never "Lights stay off tonight" or "The house is back". Only when every light was
+    replaced is the result silent;
+  - staying off once tonight's on time has passed says "Check that the lights are off now." (wall and
+    phone); before it, the on time as above;
+  - result toasts stay from the moment they show: a one-line done 4 s, "Sent" with what to check 8 s,
+    "Not confirmed" and "Not sent" 10 s. A tap closes one; while a finger or pointer is on it, it
+    stays. Tonight, Create, Autopilot and the Plan tab share one toast timer, so one never cuts
+    another's toast short;
   - an Autopilot plan that didn't save says red "Not saved" / "Try again." (or the paused words for
     the role), or amber "Not confirmed" / "The plan may not have saved. Check it, then try again.",
     never the hub's own text;

@@ -149,18 +149,41 @@ class TonightPageTests(ConnectorCase):
         return {"ticket": str(self.hub.ticket(req["key"], req["control"], req["value"],
                                               request_id=req.get("request_id")))}
 
-    def open(self, w=1920, h=1080):
-        ctx = self.browser.new_context(viewport={"width": w, "height": h})
+    # Each toast as it shows: { on, off, text } (performance.now ms), so a test can time how long it stayed. A toast
+    # replaced while it's up (new text) ends there and the new one starts.
+    REC = ("() => { const t = document.getElementById('gs-toast'), x = document.getElementById('gs-toast-text');"
+           " const L = window.__toasts = [];"
+           " new MutationObserver(() => { const n = performance.now(), last = L[L.length - 1];"
+           " if (t.hidden) { if (last && last.off == null) last.off = n; return; }"
+           " if (!last || last.off != null || last.text !== x.textContent) {"
+           " if (last && last.off == null) last.off = n; L.push({ on: n, off: null, text: x.textContent }); } })"
+           ".observe(t, { attributes: true, attributeFilter: ['hidden'], childList: true, subtree: true,"
+           " characterData: true }); }")
+
+    def open(self, w=1920, h=1080, at=None):
+        """``at``: a time-zone-aware datetime the browser's clock is fixed at (timers still run)."""
+        kw = {"timezone_id": str(at.tzinfo)} if at else {}
+        ctx = self.browser.new_context(viewport={"width": w, "height": h}, **kw)
         self.addCleanup(ctx.close)
         page = ctx.new_page()
+        if at:
+            page.clock.set_fixed_time(at)
         page.on("pageerror", lambda e: self.errors.append(str(e)))
         page.route("**/*", self._handle)
         page.expose_function("pyTicket", self._ticket)
         page.goto(BASE + reverse("gemstone_index"), wait_until="domcontentloaded")
         page.wait_for_function("document.querySelectorAll('#t-grid > *').length > 0", timeout=20000)
         page.evaluate("() => { window.bdh = window.bdh || {}; window.bdh.ticket = (r) => window.pyTicket(r); }")
+        page.evaluate(self.REC)
         page.wait_for_timeout(300)
         return page
+
+    def toast_ms(self, page, pattern, timeout=40):
+        """How long the first toast matching ``pattern`` (a JS regex source) stayed up, in ms."""
+        js = ("() => { const e = window.__toasts.find(t => new RegExp(" + json.dumps(pattern) + ").test(t.text));"
+              " return e && e.off != null ? e.off - e.on : null; }")
+        h = page.wait_for_function(js, timeout=timeout * 1000)
+        return h.json_value()
 
     def wait(self, page, js, timeout=30000):
         """``page.wait_for_function``; on a timeout the failure says what the toast and pill showed."""
@@ -919,6 +942,7 @@ class TonightPageTests(ConnectorCase):
         self.pump_until(page, lambda: 1 in self.delivered)
         self.wait(page, "() => !document.getElementById('t-hero').classList.contains('g-lv')")
         self.assertNotIn(names[pick], page.inner_text("#t-name"))
+
     def test_an_autopilot_save_superseded_elsewhere_claims_nothing(self):
         def rw(j):
             rec = self.hub.commands.get(j["command_id"]) or {}
@@ -946,3 +970,175 @@ class TonightPageTests(ConnectorCase):
                 self.play_first(page)
                 r = self.final_pill(page)
                 self.assertEqual(r, {"tone": "t-res err", "pill": "Not sent", "line": words})
+
+    # -- r6 HIGH: a light a newer change replaced isn't a success; the rest never claims the whole house -
+
+    PARTIAL_LINE = r"Changed on [^.]+\. Couldn\u2019t send to [^.]+\. Try again\."
+
+    def _split(self, control, other=None):
+        """``control``'s answer: the Hot Tub's replaced by a newer change (failed, superseded); the House's
+        ``other`` (default: Gemstone confirmed it)."""
+        tub = self.keys["tub"]
+
+        def rw(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            if rec.get("control") != control:
+                return j
+            if rec.get("key") == tub:
+                return dict(j, state="failed", reason="superseded", final=True, text=None)
+            return dict(j, **(other or {"state": "confirmed", "reason": None, "final": True}))
+        self.rewrite = rw
+
+    def test_an_undo_one_light_superseded_says_not_sent_never_the_house_is_back(self):
+        text, cls = self._undo_with_tub({"state": "failed", "reason": "superseded", "final": True, "text": None})
+        self.assertNotIn("back to", text)
+        self.assertTrue(text.endswith("Not sentTry again."), text)
+        self.assertEqual(cls, "g-toast err")
+
+    def test_lights_off_tonight_confirmed_on_one_light_and_superseded_on_the_other_is_not_done(self):
+        import re
+        page = self.open()
+        before = self._chip(page)
+        self._split("gemstone_dark_tonight")
+        self._sched(page)
+        page.click("#gs-pop .g-tg")
+        self.wait(page, "() => !document.getElementById('gs-toast').hidden")
+        page.wait_for_timeout(800)
+        text = page.evaluate(TOAST)
+        self.assertNotEqual(text, "Lights stay off tonight")
+        self.assertRegex(text, "^Not sent" + self.PARTIAL_LINE + "$")
+        self.assertEqual(page.evaluate("() => document.getElementById('gs-toast').className"), "g-toast err")
+        # The chip never says the whole schedule is off tonight.
+        self.assertEqual(self._chip(page)["a"], before["a"])
+        self.assertFalse(re.search("Off tonight", self._chip(page)["a"]))
+
+    def test_a_schedule_change_both_lights_confirmed_is_done(self):
+        """Negative control for the one above: every light confirmed is the one-line done."""
+        def rw(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            return dict(j, state="confirmed", final=True) if rec.get("control") == "gemstone_dark_tonight" else j
+        self.rewrite = rw
+        page = self.open()
+        self._sched(page)
+        page.click("#gs-pop .g-tg")
+        self.wait(page, "() => document.getElementById('gs-toast-text').textContent === 'Lights stay off tonight'")
+        self.assertEqual(self._chip(page)["a"], "\U0001f319 Off tonight")
+
+    def test_a_play_confirmed_on_one_light_and_superseded_on_the_other_is_not_a_success(self):
+        self._split("gemstone_play")
+        page = self.open()
+        self.play_first(page)
+        r = self.final_pill(page)
+        self.assertEqual((r["tone"], r["pill"]), ("t-res err", "Not sent"), r)
+        self.assertRegex(r["line"], "^" + self.PARTIAL_LINE + "$")
+
+    # -- UX r6 A: staying off after tonight's on time has passed --------------------------------------
+
+    def _stay_off_sent(self, w, h, hour, minute=0):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from gemstone.connector import reads
+        self._staged("gemstone_dark_tonight")
+        real = reads.schedule
+        self.enterContext(mock.patch.object(reads, "schedule", lambda *a, **k: dict(real(*a, **k), on_at="16:45")))
+        page = self.open(w, h, at=datetime(2026, 12, 10, hour, minute, tzinfo=ZoneInfo("America/Los_Angeles")))
+        self._sched(page)
+        page.click("#gs-pop .g-tg")
+        return page.wait_for_function("() => { const t = document.getElementById('gs-toast'),"
+                                      " x = document.getElementById('gs-toast-text').textContent;"
+                                      " return !t.hidden && /^Sent/.test(x) ? x : null; }", timeout=30000).json_value()
+
+    def test_stay_off_after_the_on_time_passed_says_check_the_lights_are_off_now(self):
+        self.assertEqual(self._stay_off_sent(1920, 1080, 21),
+                         "Sent \u00b7 Lights stay off tonightGemstone doesn't confirm schedules. "
+                         "Check that the lights are off now.")
+
+    def test_stay_off_after_the_on_time_passed_on_a_phone(self):
+        self.assertEqual(self._stay_off_sent(390, 844, 21), "SentCheck that the lights are off now.")
+
+    def test_stay_off_before_the_on_time_names_it(self):
+        self.assertEqual(self._stay_off_sent(1920, 1080, 15),
+                         "Sent \u00b7 Lights stay off tonightGemstone doesn't confirm schedules. "
+                         "Check the lights at 4:45 PM.")
+
+    # -- UX r6 B: how long each result toast stays; a tap closes it; a pointer on it holds it ---------
+
+    def assertStayed(self, ms, want):
+        self.assertGreaterEqual(ms, want - 50)
+        self.assertLess(ms, want + 1500)
+
+    def test_a_one_line_success_toast_stays_4_s(self):
+        page = self.open()
+        self._sched(page)
+        page.click("#gs-pop .g-tg")
+        self.assertStayed(self.toast_ms(page, "^Lights stay off tonight$"), 4000)
+
+    def test_a_sent_toast_with_what_to_check_stays_8_s(self):
+        self.rewrite = self.sent_final
+        page = self.open()
+        self._sched(page)
+        page.click("#gs-pop .g-tg")
+        self.assertStayed(self.toast_ms(page, "^Sent"), 8000)
+
+    def test_not_sent_and_not_confirmed_toasts_stay_10_s(self):
+        def timeout(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            if rec.get("control") != "gemstone_tonight":
+                return j
+            return dict(j, state="timed_out", final=True, text={"words": "Not confirmed", "detail": "Check the lights"})
+        page = self.open()
+        self._sched(page)
+        self.rewrite = timeout
+        page.select_option("#gs-pop select.g-sel", self._other_off_time(page))
+        self.assertStayed(self.toast_ms(page, "^Not confirmed"), 10000)
+        page.context.close()
+        self.rewrite = None
+        self.hub.paused = True
+        page = self.open()
+        self._sched(page)
+        page.click("#gs-pop .g-tg")
+        self.assertStayed(self.toast_ms(page, "^Not sent"), 10000)
+
+    def test_an_autopilot_save_failure_toast_stays_10_s(self):
+        page = self._ap_fail(lambda j: dict(j, state="refused", reason="busy", final=True))
+        self.assertStayed(self.toast_ms(page, "^Not saved"), 10000)
+
+    def test_a_toast_with_a_button_to_act_on_stays_8_s(self):
+        """"The house is back to …" with "Show it again": something to act on, so 8 s, not a 4 s success."""
+        page = self.open()
+        page.evaluate("() => { location.hash = '#create'; }")
+        page.wait_for_selector("#c-show", state="visible")
+        page.click("#c-show")
+        page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
+        page.wait_for_timeout(1500)
+        page.mouse.move(5, 300)  # not resting where the toast shows (a pointer on it holds it)
+        page.evaluate("() => { location.hash = '#tonight'; }")
+        self.assertStayed(self.toast_ms(page, "back to"), 8000)
+
+    def test_a_tap_closes_a_toast(self):
+        self.rewrite = self.sent_final
+        page = self.open()
+        self._sched(page)
+        page.click("#gs-pop .g-tg")
+        self.wait(page, "() => /^Sent/.test(document.getElementById('gs-toast-text').textContent)"
+                        " && !document.getElementById('gs-toast').hidden")
+        page.keyboard.press("Escape")  # the popover closed, so nothing covers the toast
+        page.click("#gs-toast-text")
+        self.assertLess(self.toast_ms(page, "^Sent", timeout=2), 3000)
+
+    def test_a_pointer_on_a_toast_holds_it_until_it_leaves(self):
+        self.rewrite = self.sent_final
+        page = self.open()
+        self._sched(page)
+        page.click("#gs-pop .g-tg")
+        self.wait(page, "() => /^Sent/.test(document.getElementById('gs-toast-text').textContent)"
+                        " && !document.getElementById('gs-toast').hidden")
+        page.keyboard.press("Escape")  # the popover closed, so nothing covers the toast
+        page.hover("#gs-toast-text")
+        page.wait_for_timeout(10000)  # past its 8 s
+        self.assertRegex(page.evaluate(TOAST) or "", "^Sent")
+        page.mouse.move(2, 2)
+        page.wait_for_timeout(300)
+        self.assertRegex(page.evaluate(TOAST) or "", "^Sent")  # the time it had left, not gone at once
+        self.assertGreater(self.toast_ms(page, "^Sent", timeout=12), 10000)

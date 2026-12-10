@@ -1501,6 +1501,18 @@ class LightsSwitchTests(SimpleTestCase):
         ap = (ROOT / "static/gemstone/autopilot.js").read_text(encoding="utf-8")
         self.assertIn("if (msg && !(res && (res.sent || res.superseded))) toast(msg);", ap)
 
+    def test_every_gemstone_toast_uses_the_one_shared_timer(self):
+        """UX r6: the page's one toast has one timer (GemstoneCore.showToast) whichever script shows it, so no
+        script's own timer cuts another's toast short or skips the result-toast times."""
+        for name in ("gemstone.js", "autopilot.js", "plan.js"):
+            js = (ROOT / "static/gemstone" / name).read_text(encoding="utf-8")
+            with self.subTest(script=name):
+                self.assertRegex(js, r"\.showToast\(t, \w+\.TOAST_MS\[")
+                self.assertNotRegex(js, r"setTimeout\(\(\) => \{ t\.hidden = true; \}")
+        plan = (ROOT / "static/gemstone/plan.js").read_text(encoding="utf-8")
+        self.assertIn("text === C.SENT_TEXT ? 'sent' : 'ok'", plan)  # "Sent. Check the lights…": 8 s
+
+
 class LayoutRunNameTests(Fresh, TestCase):
     """Runs aren't named any more; the UI sends whatever and the server numbers them."""
 

@@ -368,18 +368,22 @@
   // (sent, the lights didn't show it) is its own outcome, never "didn't change".
   // Superseded rows say nothing (a newer change speaks for them); all superseded: 'superseded', and the
   // caller shows no outcome.
+  // Only when a newer change replaced EVERY light is the result stale and silent. When it replaced only
+  // some, the change didn't reach every light it was for: those count as not changed (never a success),
+  // so nothing claims the whole house did; the partial words name them.
   function summarize(all) {
-    const results = live(all);
-    if (!results.length && all.length) return { level: 'superseded', text: '' };
+    if (!live(all).length && all.length) return { level: 'superseded', text: '' };
+    const results = all || [];
     const ok = results.filter((r) => r.ok), unk = results.filter((r) => !r.ok && r.unconfirmed);
     const bad = results.filter((r) => !r.ok && !r.unconfirmed && !r.sent);
     if (!bad.length && !unk.length) {
       return results.some((r) => r.sent) ? { level: 'sent', text: SENT_TEXT } : { level: 'ok', text: '' };
     }
     if (bad.length) {
-      const first = bad[0].error || 'Not changed';
+      const err = (bad.find((r) => r.error) || {}).error, first = err || 'Not changed';
       if (!ok.length && !unk.length) return { level: 'fail', text: first };
-      return { level: 'partial', text: andList(bad.map((r) => r.name)) + " didn't change: " + first };
+      // A replaced light has no error of its own: just its name ("Hot Tub didn't change.").
+      return { level: 'partial', text: andList(bad.map((r) => r.name)) + " didn't change" + (err ? ': ' + err : '.') };
     }
     const first = unk[0].error || 'Not confirmed. Check the lights';
     if (!ok.length) return { level: 'unconfirmed', text: first + '.' };
@@ -426,10 +430,11 @@
   // wasn't sent, else "not confirmed" (amber) if any may not have changed, else "sent" (grey) if
   // any was only sent, else 'confirmed' (outlined) if any was only acknowledged, else 'seen' (green).
   // 'superseded' when a newer change replaced every one: a stale result, never shown or applied.
+  // A light a newer change replaced while others answered counts as not sent: success needs every light.
   function resultPhase(all) {
     if (!all || !all.length) return 'notsent';
-    const results = live(all);
-    if (!results.length) return 'superseded';
+    if (!live(all).length) return 'superseded';
+    const results = all;
     if (results.every((r) => r.ok)) return results.some((r) => r.confirmed) ? 'confirmed' : 'seen';
     if (results.some((r) => !r.ok && !r.unconfirmed && !r.sent)) return 'notsent';
     if (results.some((r) => r.unconfirmed)) return 'unconfirmed';
@@ -442,7 +447,7 @@
     const phase = resultPhase(all);
     const r = resultPill(phase, seen, time);
     if (phase === 'seen' || phase === 'confirmed' || phase === 'superseded') return r;
-    const results = live(all);
+    const results = all;
     const ok = results.filter((x) => x.ok), unk = results.filter((x) => !x.ok && x.unconfirmed);
     const bad = results.filter((x) => !x.ok && !x.unconfirmed && !x.sent);
     const sent = results.filter((x) => x.sent);
@@ -507,6 +512,8 @@
     if (!t) return 'Check the lights at sunset.';  // no on time known yet (UX)
     return 'Check the lights ' + (nightMin(now) >= nightMin(t) ? 'tomorrow ' : '') + 'at ' + fmt(t) + '.';
   }
+  // Tonight's on time ``t`` has passed (``now`` HH:MM, night order); unknown (sunset): not known to have.
+  const stayOffPassed = (t, now) => !!t && nightMin(now) >= nightMin(t);
   // The guest-safe paused words (P1) when the hub's text is missing.
   const PAUSED_LINE = 'Control is paused for now. Try again later.';
   // The hero's state after a change Gemstone confirmed (it's final), until a later reading says
@@ -522,7 +529,46 @@
     });
   }
   const isStale = (results) => resultPhase(results) === 'superseded';
-  const api = { PILL, PILL_MS, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, isStale, CONFIRMED_BY, PAUSED_LINE, applyHeld, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
+  // Result toasts (UX), from the moment one appears: a one-line success 4 s; "Sent" with what to check
+  // 8 s; "Not confirmed" / "Not sent" (and other failures) 10 s.
+  const TOAST_MS = { ok: 4000, sent: 8000, warn: 10000, err: 10000 };
+  // The page's one toast (gemstone.js, autopilot.js and plan.js all show theirs in it) has one timer,
+  // so one script's timer never cuts another's toast short. A tap closes it; while a finger or pointer
+  // is on it, the timer stops, and picks up where it was when it leaves. ``now`` and ``timers`` are for tests.
+  const TOASTS = new WeakMap();
+  function showToast(el, ms, deps) {
+    const d = deps || {};
+    const now = d.now || (() => Date.now());
+    const T = d.timers || { set: (f, t) => setTimeout(f, t), clear: (id) => clearTimeout(id) };
+    let s = TOASTS.get(el);
+    if (!s) {
+      s = { id: null, end: 0, left: 0, held: false };
+      s.arm = (t) => { T.clear(s.id); s.end = now() + t; s.id = T.set(() => { s.id = null; el.hidden = true; }, t); };
+      const hold = () => {
+        if (s.held) return;
+        s.held = true;
+        if (s.id != null) { T.clear(s.id); s.id = null; s.left = Math.max(0, s.end - now()); }
+      };
+      const go = () => {
+        if (!s.held) return;
+        s.held = false;
+        if (!el.hidden) s.arm(s.left);
+      };
+      el.addEventListener('pointerenter', hold);
+      el.addEventListener('pointerdown', hold);
+      el.addEventListener('pointerleave', go);
+      el.addEventListener('pointercancel', go);
+      el.addEventListener('click', (e) => {
+        // The toast's own button ("Show it again", "Undo") does its own thing (and may show a new toast).
+        if (e && e.target && e.target.closest && e.target.closest('button')) return;
+        T.clear(s.id); s.id = null; s.held = false; el.hidden = true;
+      });
+      TOASTS.set(el, s);
+    }
+    el.hidden = false;
+    if (s.held) { T.clear(s.id); s.id = null; s.left = ms; } else s.arm(ms);
+  }
+  const api = { PILL, PILL_MS, TOAST_MS, showToast, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, stayOffPassed, isStale, CONFIRMED_BY, PAUSED_LINE, applyHeld, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
     dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;
