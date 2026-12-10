@@ -17,6 +17,7 @@ from unittest import mock, skipUnless
 from urllib.parse import urlsplit
 
 from bdh_sdk import appliances as ap
+from bdh_sdk.testing import FakeAppliances
 from django.conf import settings
 from django.contrib.staticfiles import finders
 from django.test import tag
@@ -226,6 +227,15 @@ class TonightPageTests(ConnectorCase):
         r = self.final_pill(page)
         self.assertEqual(r, {"tone": "t-res sent", "pill": "Sent", "line": "Check the lights to be sure."})
         self.assertEqual(page.inner_text("#t-name"), before)
+
+    @skipUnless(hasattr(FakeAppliances, "_readings"), "the SDK fake settles from plain readings from 0.67.0b2")
+    def test_power_read_back_is_the_solid_observed_pill(self):
+        """UX B1: a reading of the lights (observed) is the solid green pill, with no second line."""
+        page = self.open()
+        page.evaluate("() => document.querySelector('[data-lights]').click()")
+        r = self.final_pill(page)
+        self.assertEqual(r["tone"], "t-res ok")
+        self.assertEqual(r["line"], "")
 
     # -- r1 #3: Autopilot and Create's undo never overwrite a final Sent -----------------------------
 

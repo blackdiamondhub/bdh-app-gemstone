@@ -411,6 +411,29 @@ class Sdk067Tests(ConnectorCase):
         self.assertEqual(r["sampled_at"], core.state("house")["read_at"])
         self.assertLessEqual(r["sampled_at"], r["observed_at"])
 
+    @skipUnless(hasattr(FakeAppliances, "_readings"), "the SDK fake settles from plain readings from 0.67.0b2")
+    def test_a_power_change_settles_observed_from_the_next_reading(self):
+        """§13.7: power has a sensor (``on``), so its result is the lights read back. The next poll's plain
+        report, sampled after the permit, settles it observed (SDK 0.67.0b2 fake, as the hub)."""
+        h = self.keys["house"]
+        self.assertEqual(self.send(h, "power", False), ("dispatched", None))
+        cid = list(self.hub.commands)[-1]
+        cloud.forget()
+        worker.sync_once()
+        got = self.hub.status(cid)
+        self.assertEqual((got.state, got.value_observed), ("observed", False))
+
+    @skipUnless(hasattr(FakeAppliances, "_readings"), "the SDK fake settles from plain readings from 0.67.0b2")
+    def test_a_reading_still_showing_the_old_power_settles_nothing(self):
+        """Negative control: the lights read back still on (the controller didn't apply it) leave it open."""
+        h = self.keys["house"]
+        self.assertEqual(self.send(h, "power", False), ("dispatched", None))
+        cid = list(self.hub.commands)[-1]
+        self.fake.states["house"]["onState"] = True
+        cloud.forget()
+        worker.sync_once()
+        self.assertEqual(self.hub.status(cid).state, "dispatched")
+
     def test_a_cached_state_reports_its_read_time_not_when_it_was_packaged(self):
         h = self.keys["house"]
         cloud.forget()
