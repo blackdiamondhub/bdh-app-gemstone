@@ -306,6 +306,8 @@
   // one light's slow answer never holds the next light's command back. Resolves to
   // [{ id, name, ok, unconfirmed, state, reason, text, command_id, error, code }], one per
   // controller, in order; never rejects.
+  // The rows a newer change didn't replace: only these say what happened.
+  const live = (results) => (results || []).filter((r) => !r.superseded);
   async function command(deps, ctrls, ids, control, value, correlation) {
     const byId = {};
     (ctrls || []).forEach((c) => { byId[String(c.id)] = c; });
@@ -335,9 +337,10 @@
       waits.push(settle(deps, first).then((r) => {
         Object.assign(row, { state: r.state, reason: r.reason, command_id: r.command_id, final: r.final,
           text: r.text || null });
-        row.ok = r.state === 'observed' || r.state === 'confirmed' ||
-          // A newer change on the same control replaced it (a slider moved on): not an error.
-          (r.state === 'failed' && r.reason === 'superseded');
+        row.ok = r.state === 'observed' || r.state === 'confirmed';
+        // A newer change on the same control replaced it (a slider moved on, a second edit): not an
+        // error, and never a success either. Its result is stale: the newer change's result speaks.
+        row.superseded = r.state === 'failed' && r.reason === 'superseded';
         // Gemstone said it applied it (a vendor confirmation, not a reading of the lights).
         row.confirmed = r.state === 'confirmed';
         row.at = r.at || null;
@@ -349,7 +352,7 @@
         if (row.unconfirmed) {
           const t = r.text || {};
           row.error = [t.words || 'Not confirmed', t.detail || 'Check the lights'].join('. ');
-        } else if (!row.ok && !row.sent) {
+        } else if (!row.ok && !row.sent && !row.superseded) {
           const t = r.text || {};
           row.error = [t.words, t.detail].filter(Boolean).join('. ') || 'Not changed';
         }
@@ -363,7 +366,11 @@
   // { level: 'ok' | 'partial' | 'unconfirmed' | 'fail', text }.
   // Partial results name what didn't change, so nobody assumes every light did. "Not confirmed"
   // (sent, the lights didn't show it) is its own outcome, never "didn't change".
-  function summarize(results) {
+  // Superseded rows say nothing (a newer change speaks for them); all superseded: 'superseded', and the
+  // caller shows no outcome.
+  function summarize(all) {
+    const results = live(all);
+    if (!results.length && all.length) return { level: 'superseded', text: '' };
     const ok = results.filter((r) => r.ok), unk = results.filter((r) => !r.ok && r.unconfirmed);
     const bad = results.filter((r) => !r.ok && !r.unconfirmed && !r.sent);
     if (!bad.length && !unk.length) {
@@ -410,6 +417,7 @@
   // ``phase`` 'seen': the lights were read back (solid green); 'confirmed': Gemstone acknowledged it
   // (outlined green, the second line says who); ``time`` only on the wall.
   function resultPill(phase, seen, time) {
+    if (phase === 'superseded') return null;  // stale: no pill, the newer change's result speaks
     if (phase === 'seen') return { pill: seen || 'Done', line: '', tone: 'ok' };
     if (phase === 'confirmed') return { pill: seen || 'Done', line: confirmedLine(time), tone: 'conf' };
     return Object.assign({}, PILL[phase] || PILL.notsent);
@@ -417,8 +425,11 @@
   // One phase for a change sent to several lights, the worst outcome: "not sent" (red) if any
   // wasn't sent, else "not confirmed" (amber) if any may not have changed, else "sent" (grey) if
   // any was only sent, else 'confirmed' (outlined) if any was only acknowledged, else 'seen' (green).
-  function resultPhase(results) {
-    if (!results || !results.length) return 'notsent';
+  // 'superseded' when a newer change replaced every one: a stale result, never shown or applied.
+  function resultPhase(all) {
+    if (!all || !all.length) return 'notsent';
+    const results = live(all);
+    if (!results.length) return 'superseded';
     if (results.every((r) => r.ok)) return results.some((r) => r.confirmed) ? 'confirmed' : 'seen';
     if (results.some((r) => !r.ok && !r.unconfirmed && !r.sent)) return 'notsent';
     if (results.some((r) => r.unconfirmed)) return 'unconfirmed';
@@ -427,10 +438,11 @@
   // The pill for a change to several lights: the worst outcome's pill; when the lights didn't
   // all end the same way, the second line says which did what ("Changed on House. Couldn't send
   // to Hot Tub. Try again."). Names only, never a reason code.
-  function resultFor(results, seen, time) {
-    const phase = resultPhase(results);
+  function resultFor(all, seen, time) {
+    const phase = resultPhase(all);
     const r = resultPill(phase, seen, time);
-    if (phase === 'seen' || phase === 'confirmed') return r;
+    if (phase === 'seen' || phase === 'confirmed' || phase === 'superseded') return r;
+    const results = live(all);
     const ok = results.filter((x) => x.ok), unk = results.filter((x) => !x.ok && x.unconfirmed);
     const bad = results.filter((x) => !x.ok && !x.unconfirmed && !x.sent);
     const sent = results.filter((x) => x.sent);
@@ -492,7 +504,7 @@
   // ``now`` HH:MM; "tomorrow at" once that time has passed tonight (night order: after midnight is later).
   const NO_SCHED_ACK = 'Gemstone doesn\'t confirm schedules. ';
   function checkLightsAt(t, now, fmt) {
-    if (!t) return 'Check the lights.';
+    if (!t) return 'Check the lights at sunset.';  // no on time known yet (UX)
     return 'Check the lights ' + (nightMin(now) >= nightMin(t) ? 'tomorrow ' : '') + 'at ' + fmt(t) + '.';
   }
   // The guest-safe paused words (P1) when the hub's text is missing.
@@ -509,7 +521,8 @@
       c.state = Object.assign({}, st, { on: hd.on }, hd.pattern ? { pattern: hd.pattern } : {});
     });
   }
-  const api = { PILL, PILL_MS, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, CONFIRMED_BY, PAUSED_LINE, applyHeld, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
+  const isStale = (results) => resultPhase(results) === 'superseded';
+  const api = { PILL, PILL_MS, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, isStale, CONFIRMED_BY, PAUSED_LINE, applyHeld, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
     dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;

@@ -30,11 +30,21 @@
     and the controls disabled. Once the hub says Gemstone took it (dispatched), the spinner stops, the
     chip shows the new setting framed by a neutral "Sent · Lights go off at 9 PM" / "Gemstone doesn't
     confirm schedules. Check the lights at 9 PM." (phones: "Sent" / "Check the lights at 9 PM."; stay
-    off and back on name tonight's on time; "tomorrow at" once that time has passed; plain "Check the
-    lights." when the site has no sunset). A later refusal or failure replaces it and puts the chip back
-    (red "Not sent" / "Try again.", the paused words, or amber "Not confirmed"); the next schedule
+    off and back on name tonight's on time; "tomorrow at" once that time has passed; "at sunset" when
+    no on time is known, and back on then reads "Lights come on at sunset"). The spinner takes the
+    caret's place right after the chip's label (at least 24 px on the wall); while busy every popover
+    control is dimmed alike, the − and + included, and on a phone the popover's "Schedule" heading
+    spins too. "Lights stay off tonight" is tonight only, so the chip reads "Off tonight" / "Comes on
+    again tomorrow". A later refusal or failure replaces it and puts the chip back
+    (red "Not sent" / "Try again.", the paused words, or amber "Not confirmed" / "The schedule may not
+    have changed. Check it, then try again." (phones: "Check the schedule, then try again.")); the next schedule
     reading replaces it too. Done is one line ("Lights go off at 9 PM"), no "Confirmed by". The hero
     shows the lights off only for a light Gemstone confirmed or was seen off, as for a play;
+  - only the newest change's answer counts: a schedule edit made after an earlier one reached "Sent"
+    is never overwritten by the earlier one's later answer (done, refused or superseded), and the same
+    holds for a second play, power or brightness tap while the first is out. A change the hub
+    superseded (a newer one replaced it, here or elsewhere) is never a success: no toast, no pill, no
+    state written; the next reading shows what won;
   - an Autopilot plan that didn't save says red "Not saved" / "Try again." (or the paused words for
     the role), or amber "Not confirmed" / "The plan may not have saved. Check it, then try again.",
     never the hub's own text;

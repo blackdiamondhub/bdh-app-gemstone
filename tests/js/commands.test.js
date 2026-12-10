@@ -69,13 +69,15 @@ test('command: a controller waiting to connect gets no ticket and no post', asyn
   assert.deepEqual(d.calls.tickets.map((t) => t.key), ['gem-house']);
 });
 
-test('command: refused, failed and thrown results are not ok; superseded is', async () => {
+test('command: refused, failed and thrown results are not ok; superseded is neither ok nor an error', async () => {
   const d = deps({
     house: { state: 'refused', reason: 'invalid_value', text: { words: 'Not changed', detail: 'Brightness is 1 to 100 %' } },
     tub: { state: 'failed', reason: 'superseded' },
   });
   const res = await core.command(d, CTRLS, ['house', 'tub'], 'brightness_pct', 40);
-  assert.deepEqual(res.results.map((r) => r.ok), [false, true]);
+  assert.deepEqual(res.results.map((r) => r.ok), [false, false]);
+  assert.deepEqual(res.results.map((r) => !!r.superseded), [false, true]);
+  assert.equal(res.results[1].error, undefined, 'a superseded change is not an error');
   assert.equal(res.results[0].error, 'Not changed. Brightness is 1 to 100 %');
   const e = Object.assign(new Error('x'), { code: 'no_shell' });
   const res2 = await core.command(deps({ house: e }), CTRLS, ['house'], 'power', true);
@@ -329,7 +331,7 @@ test('the page: the hero shows only what was seen; the switch and slider stay wh
   const send = js.slice(js.indexOf('async function sendWant'), js.indexOf('async function play('));
   // A light's state changes only once the hub saw that light change, or Gemstone confirmed it (final;
   // UX B2), and only that light's.
-  assert.match(send, /const done = res\.results\.filter\(\(x\) => x\.state === 'observed' \|\| x\.state === 'confirmed'\);/);
+  assert.match(send, /const done = wt === wantTok \? res\.results\.filter\(\(x\) => x\.state === 'observed' \|\| x\.state === 'confirmed'\) : \[\];/);
   assert.match(send, /if \(!seenIds\.has\(String\(c\.id\)\)\) return;/);
   assert.equal((send.match(/c\.state =/g) || []).length, 1);
   assert.match(send, /Core\.resultFor\(res\.results,/);
@@ -502,8 +504,8 @@ test('the page: confirmed updates the hero and holds it; Autopilot and undo keep
   const auto = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/autopilot.js'), 'utf8');
   assert.match(js, /if \(row\.confirmed\) HELD\[String\(c\.id\)\] = /);
   assert.match(js, /Core\.applyHeld\(s\.controllers, HELD\);\s*S = s;/);
-  assert.match(auto, /if \(msg && !\(res && res\.sent\)\) toast\(msg\);/);
+  assert.match(auto, /if \(msg && !\(res && \(res\.sent \|\| res\.superseded\)\)\) toast\(msg\);/);
   // "The house is back" only when the undo came back ok; Sent says Sent; anything else always says so.
-  assert.match(js, /outcome = r\.level === 'ok' \? 'back' : r\.level === 'sent' \? 'sent' : 'not_sent';/);
+  assert.match(js, /outcome = r\.level === 'ok' \? 'back' : r\.level === 'sent' \? 'sent'\s+: r\.level === 'superseded' \? null : 'not_sent';/);
   assert.match(js, /else if \(told && outcome === 'sent'\) \{/);
 });

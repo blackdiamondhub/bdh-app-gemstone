@@ -121,10 +121,11 @@
     showBusy(value.op);
     try {
       const r = await window.GemstoneCmd.anchor('gemstone_timer_edit', value);
-      // Done only when Gemstone said so (confirmed); a final "dispatched" was sent, not confirmed.
-      toast(r.sent ? window.GemstoneCore.SENT_TEXT : r.final ? DONE[value.op] : DOING[value.op]);
+      // Done only when Gemstone said so (confirmed); a final "dispatched" was sent, not confirmed. Replaced
+      // by a newer change (superseded): no word; the reload shows what won.
+      if (!r.superseded) toast(r.sent ? window.GemstoneCore.SENT_TEXT : r.final ? DONE[value.op] : DOING[value.op]);
       clearTimeout(pollT);
-      pollT = setTimeout(() => { if (!$('v-plan').hidden) load(); }, r.final ? 0 : 4000);
+      pollT = setTimeout(() => { if (!$('v-plan').hidden) load(); }, r.final || r.superseded ? 0 : 4000);
       return true;
     } catch (e) {
       toast(e.message, true);

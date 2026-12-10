@@ -106,7 +106,27 @@ test('checkLightsAt: when to look after a schedule Gemstone does not confirm; to
   // after midnight is later in the night, both ways
   assert.equal(core.checkLightsAt('01:00', '23:30', f), 'Check the lights at T01:00.');
   assert.equal(core.checkLightsAt('22:00', '00:30', f), 'Check the lights tomorrow at T22:00.');
-  assert.equal(core.checkLightsAt('', '10:00', f), 'Check the lights.');
+  // No on time known yet: "at sunset" (UX), never a bare "Check the lights."
+  assert.equal(core.checkLightsAt('', '10:00', f), 'Check the lights at sunset.');
+  assert.equal(core.checkLightsAt(null, '23:30', f), 'Check the lights at sunset.');
+});
+
+test('a superseded change is stale: no outcome, no pill, and it never counts as done', () => {
+  const sup = { id: 'house', name: 'House', ok: false, superseded: true, state: 'failed', reason: 'superseded' };
+  const seen = { id: 'tub', name: 'Hot Tub', ok: true, state: 'observed' };
+  const bad = { id: 'tub', name: 'Hot Tub', ok: false, state: 'refused', error: 'x' };
+  assert.equal(core.resultPhase([sup]), 'superseded');
+  assert.equal(core.isStale([sup]), true);
+  assert.equal(core.resultFor([sup], 'Lights go off at 10 PM'), null);
+  assert.equal(core.resultPill('superseded'), null);
+  assert.deepEqual(core.summarize([sup]), { level: 'superseded', text: '' });
+  // Next to a real answer it says nothing: the other light's result speaks alone.
+  assert.equal(core.resultPhase([sup, seen]), 'seen');
+  assert.equal(core.isStale([sup, seen]), false);
+  assert.deepEqual(core.summarize([sup, seen]), { level: 'ok', text: '' });
+  assert.equal(core.resultPhase([sup, bad]), 'notsent');
+  assert.equal(core.resultFor([sup, bad]).line, 'Try again.', 'not "Changed on House": it never changed');
+  assert.equal(core.resultPhase([]), 'notsent');
 });
 
 test('heroHidden matches the pinned bar observer', () => {

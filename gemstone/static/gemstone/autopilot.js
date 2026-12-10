@@ -74,8 +74,8 @@
         const j = r.ok ? await r.json() : {};
         if (j.settings) A = j.settings;
         // Only "Sent" (Gemstone didn't say it applied): the toast already says so; "Autopilot on" would
-        // claim more than anyone knows.
-        if (msg && !(res && res.sent)) toast(msg);
+        // claim more than anyone knows. Superseded (a newer change replaced it): nothing to claim either.
+        if (msg && !(res && (res.sent || res.superseded))) toast(msg);
       } catch (e) {
         A = before;
         toast.apply(null, failWords(e));

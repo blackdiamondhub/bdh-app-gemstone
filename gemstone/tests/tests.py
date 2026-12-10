@@ -1486,6 +1486,21 @@ class LightsSwitchTests(SimpleTestCase):
             self.assertGreater(len(used), 10, name)
             self.assertEqual(sorted(used - have), [], name)
 
+    def test_only_the_newest_changes_answer_moves_the_lights_state(self):
+        """Reviewer r5: an older Tonight/brightness answer (superseded or not) never writes the shown state."""
+        js = (ROOT / "static/gemstone/gemstone.js").read_text(encoding="utf-8")
+        self.assertRegex(js, r"const done = wt === wantTok \? res\.results\.filter")
+        self.assertRegex(js, r"new Set\(bt === brightTok \? res\.results\.filter")
+        self.assertEqual(len(re.findall(r"\+\+brightTok", js)), 1)
+        self.assertEqual(len(re.findall(r"\+\+wantTok", js)), 1)
+
+    def test_a_superseded_plan_or_autopilot_change_claims_nothing(self):
+        plan = (ROOT / "static/gemstone/plan.js").read_text(encoding="utf-8")
+        self.assertIn("if (!r.superseded) toast(", plan)
+        self.assertIn("r.final || r.superseded ? 0 : 4000", plan)
+        ap = (ROOT / "static/gemstone/autopilot.js").read_text(encoding="utf-8")
+        self.assertIn("if (msg && !(res && (res.sent || res.superseded))) toast(msg);", ap)
+
 class LayoutRunNameTests(Fresh, TestCase):
     """Runs aren't named any more; the UI sends whatever and the server numbers them."""
 

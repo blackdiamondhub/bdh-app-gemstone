@@ -496,6 +496,7 @@
     const el = $('t-res');
     if (!el) return;
     clearTimeout(resTimer);
+    if (!r) { el.hidden = true; $('t-hero').classList.remove('g-res', 'g-res2'); return; }
     el.className = 't-res ' + r.tone;
     el.querySelector('b').textContent = r.pill;
     el.querySelector('span').textContent = r.line || '';
@@ -515,9 +516,12 @@
   }
   const wantOf = (c) => (W && c && W.ids.includes(c.id)
     ? { on: W.on, pattern: W.pattern || (c.state && c.state.pattern) } : (c && c.state) || {});
+  // Only the newest Tonight change's answer moves the lights' state (a second tap while one is out):
+  // an older one's answer, superseded or not, never does.
+  let wantTok = 0;
   async function sendWant(list, want, control, value) {
     const me = { ids: list.map((c) => c.id), on: !!want.on, pattern: want.pattern || null };
-    const tok = ++resTok;
+    const tok = ++resTok, wt = ++wantTok;
     W = me;
     showResult(Core.resultPill('accepted'));
     renderView();
@@ -531,7 +535,7 @@
     // Each light seen to change, or that Gemstone confirmed changed (final): now that's what it
     // shows. The others keep the last state they were seen in, so the hero and each light's card
     // agree with what the lights showed. A confirmed one is held until a later reading.
-    const done = res.results.filter((x) => x.state === 'observed' || x.state === 'confirmed');
+    const done = wt === wantTok ? res.results.filter((x) => x.state === 'observed' || x.state === 'confirmed') : [];
     const seenIds = new Set(done.map((x) => String(x.id)));
     list.forEach((c) => {
       if (!seenIds.has(String(c.id))) return;
@@ -546,8 +550,8 @@
       const r = Core.resultFor(res.results, Core.seenWords(me.on, me.pattern || ((list[0] || {}).state || {}).pattern),
         confirmedTime(res.results));
       const shell = res.results.find((x) => x.code === 'no_shell');
-      if (shell) r.line = shell.error; // outside the hub's page: say where to open it
-      showResult(r);
+      if (r && shell) r.line = shell.error; // outside the hub's page: say where to open it
+      showResult(r);  // null (replaced by a change from elsewhere): no pill
     }
     renderView();
     if (!pending) refreshSoon(2000);
@@ -845,7 +849,7 @@
   }
 
   // ------------------------------------------------------------ tonight
-  let bright = null, brightTimer = null, brightLive = false;
+  let bright = null, brightTimer = null, brightLive = false, brightTok = 0;
   // The brightness last set on this pattern: the slider stays there (it never moves back on its
   // own) until another pattern plays.
   let brightSet = null; // { pct, pid }
@@ -952,6 +956,15 @@
     }
     return sc;
   }
+  // The chip's first line and its caret. While a change is out the caret's place holds the spinner (UX):
+  // the label stays, the chip keeps its size.
+  function schedLabel(text) {
+    const a = $('t-sched-a');
+    a.textContent = text + ' ';
+    const c = h('span', 't-caret' + (schedBusy ? ' busy' : ''), schedBusy ? '' : '▾');
+    c.setAttribute('aria-hidden', 'true');
+    a.appendChild(c);
+  }
   function renderSched() {
     const sc = schedShown(), sn = S.schedule_now, b = $('t-sched');
     // A schedule change out to the lights: the chip spins until the hub answers (nothing is claimed yet).
@@ -962,7 +975,7 @@
       b.hidden = false;
       b.classList.remove('off');
       const now = new Date(), until = new Date(sn.until), starts = sn.starts ? new Date(sn.starts) : null;
-      $('t-sched-a').textContent = (starts ? fmtTime(starts) : 'Now') + ' → ' + fmtTime(until) + ' ▾';
+      schedLabel((starts ? fmtTime(starts) : 'Now') + ' → ' + fmtTime(until));
       $('t-sched-b').textContent = '\u{1F4C5} ' + sn.name + ' \u00b7 '
         + (starts ? 'on at ' + fmtTime(starts) : 'off in ' + leftTxt(until - now));
       return;
@@ -971,12 +984,13 @@
     if (!sc) return;
     b.classList.toggle('off', !!sc.dark);
     if (sc.dark) {
-      $('t-sched-a').textContent = '🌙 Schedule off ▾';
-      $('t-sched-b').textContent = "Lights won't come on";
+      // "Lights stay off tonight" is for tonight only (the connector keeps them off until morning).
+      schedLabel('🌙 Off tonight');
+      $('t-sched-b').textContent = 'Comes on again tomorrow';
       return;
     }
     const off = offAt(sc);
-    $('t-sched-a').textContent = onLabel(sc) + ' → ' + (off ? fmtTime(off) : '—') + ' ▾';
+    schedLabel(onLabel(sc) + ' → ' + (off ? fmtTime(off) : '—'));
     const now = new Date(), on = sc.on_at ? atToday(sc.on_at) : null;
     let sub;
     if (!sc.autopilot) sub = 'Autopilot is off';
@@ -1009,7 +1023,9 @@
       return;
     }
     const hd = h('div', 'g-schh');
-    hd.appendChild(h('b', '', 'Schedule'));
+    const hb = hd.appendChild(h('b', '', 'Schedule'));
+    // The phone's popover covers the chip: its heading spins instead while a change is out (UX).
+    if (schedBusy) { const sp = h('span', 'g-spin g-schspin'); sp.setAttribute('aria-hidden', 'true'); hb.appendChild(sp); }
     const tg = h('button', 'g-tg' + (sc.dark ? '' : ' on'));
     tg.setAttribute('aria-label', sc.dark ? 'Schedule off tonight' : 'Schedule on');
     tg.appendChild(h('span', 'g-sw'));
@@ -1100,14 +1116,18 @@
     toast(PHONE.matches ? [{ b: 'Sent' }, { line: check }]
       : [{ b: 'Sent' }, ' \u00b7 ' + what, { line: Core.NO_SCHED_ACK + check }], 'sent');
   }
+  // Only the newest schedule change's result counts (a guest can edit again once one is Sent): an older
+  // one's answer, superseded or not, never touches the chip, the schedule or the toasts.
+  let schedGen = 0;
   async function setSchedule(body) {
     clearTimeout(nudgeT);
     schedDraft = null;
-    const mine = {};
+    const mine = {}, gen = ++schedGen, newest = () => gen === schedGen;
     let busy = true, told = false;
     const unbusy = () => { if (busy) { busy = false; schedBusy--; } };
     const sent = () => {
       unbusy();
+      if (!newest()) return;
       schedSent = Object.assign({}, schedSent, body, { _by: mine });
       if (!told) { told = true; schedSentToast(body); }
       renderView(); redrawSched();
@@ -1135,6 +1155,20 @@
       }
     } finally { unbusy(); pending--; }
     const results = (res && res.results) || [];
+    const drop = () => { if (schedSent && schedSent._by === mine) schedSent = null; };
+    if (!newest()) {
+      // A newer change is out or answered: this answer is stale. The next reading reconciles.
+      if (!pending) refreshSoon(2000);
+      return;
+    }
+    const phase = Core.resultPhase(results);
+    if (phase === 'superseded') {
+      // Replaced by a change from elsewhere: claim nothing; the next reading shows what won.
+      drop();
+      renderView(); redrawSched();
+      if (!pending) refreshSoon(0);
+      return;
+    }
     const done = results.filter((x) => x.state === 'observed' || x.state === 'confirmed');
     if (body.dark) {
       done.forEach((row) => {
@@ -1145,8 +1179,6 @@
         else delete HELD[String(c.id)];
       });
     }
-    const phase = Core.resultPhase(results);
-    const drop = () => { if (schedSent && schedSent._by === mine) schedSent = null; };
     if (!res) {
       drop();
       toast('Waiting to connect', true);
@@ -1164,6 +1196,11 @@
       const r = Core.resultFor(results);
       const shell = results.find((x) => x.code === 'no_shell');
       if (shell) r.line = shell.error;  // outside the hub's page: say where to open it
+      if (r.tone === 'warn') {
+        // It may or may not have taken: the schedule's words, not the lights' (UX).
+        r.line = PHONE.matches ? 'Check the schedule, then try again.'
+          : 'The schedule may not have changed. Check it, then try again.';
+      }
       toast([{ b: r.pill }, { line: r.line }], r.tone === 'warn' ? 'warn' : true);
     }
     renderView(); redrawSched();
@@ -1548,7 +1585,7 @@
         const pp = lit[0].state.pattern;
         brightSet = pp ? { pct, pid: pp.id } : null;
         // The slider stays where it was put; the pill says whether the lights took it.
-        const tok = ++resTok;
+        const tok = ++resTok, bt = ++brightTok;
         showResult(Core.resultPill('accepted'));
         pending++;
         const deps = Object.assign({}, cmdDeps, {
@@ -1557,7 +1594,8 @@
         let res = { results: [] };
         try { res = await Core.command(deps, S.controllers, lit.map((c) => c.id), 'brightness_pct', pct); } catch (e) { /* not sent */ }
         pending--;
-        const seenIds = new Set(res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)));
+        // Only the newest brightness change's answer moves the lights' state.
+        const seenIds = new Set(bt === brightTok ? res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)) : []);
         lit.forEach((c) => { if (seenIds.has(String(c.id)) && c.state.pattern) c.state.pattern.brightness = Math.round(pct * 255 / 100); });
         if (tok === resTok) showResult(Core.resultFor(res.results, 'Brightness ' + pct + '%', confirmedTime(res.results)));
         if (!pending) refreshSoon(2000);
@@ -1754,7 +1792,8 @@
         let r = null;
         if (t.undo) r = await cmd(t.ids, 'gemstone_undo', { of: t.undo });
         else if (applied && !t.prevOn && list.length) r = await cmd(t.ids, 'power', false);
-        if (r) outcome = r.level === 'ok' ? 'back' : r.level === 'sent' ? 'sent' : 'not_sent';
+        if (r) outcome = r.level === 'ok' ? 'back' : r.level === 'sent' ? 'sent'
+          : r.level === 'superseded' ? null : 'not_sent';  // replaced by a newer change: say nothing
       } catch (e) { outcome = e && e.unconfirmed ? 'unconfirmed' : 'not_sent'; }
       finally { pending--; if (!pending) refreshSoon(2000); }
     } else renderView();
