@@ -20,6 +20,10 @@
     Gemstone confirmed it for every light; an undo where a light wasn't sent reads red "Not sent" /
     "Try again.", and one a light didn't confirm reads amber "Not confirmed" / "The lights may not
     have changed. Check them, then try again." (never silent); after a final "Sent" the toast keeps saying "Sent";
+  - leaving Create (or idling out) before "Show on house" has answered waits for that answer, and
+    for any live preview still on its way, before putting the house back, so the restore is never
+    overtaken and never skipped. Nothing about the house is claimed until a restore's reply says so;
+    a preview Gemstone refused changed nothing, so nothing is sent and nothing is said;
   - while appliance control is paused, admins read "Control is paused for maintenance."; guests read
     the SDK's "Control is paused for now. Try again later.", on the Tonight pill too.
 - The command ticket carries the page's signed visitor id (SDK 0.67 `ap.ticket(request)`); nothing

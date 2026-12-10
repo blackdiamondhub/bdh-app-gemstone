@@ -141,10 +141,22 @@ test('Create has no lights switch; edits only go live during a try', () => {
 test('a try is undone by its own hub command, by correlation id, when it ends', () => {
   const s = body('startTry');
   assert.ok(/'gemstone_preview', \{ spec: spec\(\), start: true \}/.test(s));
-  assert.ok(/T\.undo = r\.correlation/.test(s), 'the start command\'s correlation id is the undo handle');
+  assert.ok(/t\.started = cmd\(ids, 'gemstone_preview'[^\n]*\.then\(\(r\) => \{ t\.undo = r\.correlation; \}\)/.test(s),
+    'the start command\'s correlation id is the undo handle, kept on its own try');
   const e = body('endTry');
   assert.ok(/cmd\(t\.ids, 'gemstone_undo', \{ of: t\.undo \}\)/.test(e));
-  assert.ok(/cmd\(t\.ids, 'power', false\)/.test(e), 'nothing was on before: turn it back off');
+  assert.ok(/applied && !t\.prevOn && list\.length\) r = await cmd\(t\.ids, 'power', false\)/.test(e),
+    'nothing was on before: turn it back off (only once the start applied)');
+});
+
+// A restore is claimed only from its reply: never by default, never before the start (or a live push) answers.
+test('endTry claims nothing until a reply, and waits for the start and any live push first', () => {
+  const e = body('endTry');
+  assert.ok(/let outcome = null;/.test(e), 'the outcome starts unclaimed');
+  assert.ok(!/outcome = 'back'/.test(e), 'nothing sets "back" except a reply\'s ok level');
+  assert.ok(/told && outcome === 'back'\)/.test(e), '"The house is back" only for a restore that came back ok');
+  const started = e.indexOf('await t.started'), live = e.indexOf('await C.liveP'), undo = e.indexOf("'gemstone_undo'");
+  assert.ok(started > 0 && live > 0 && undo > started && undo > live, 'the start and live push are awaited before the undo');
 });
 
 test('leaving Create ends the try (puts the house back)', () => {

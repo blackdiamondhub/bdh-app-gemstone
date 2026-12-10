@@ -55,6 +55,9 @@ class TonightPageTests(ConnectorCase):
         self.posts = []
         self.close_on_poll = False  # each status poll runs the hub past the confirm window (sweep)
         self.answers = []  # (method, path tail, status, body) of each command call, for failure messages
+        # ``hold(body)`` True keeps that command POST unanswered (a slow hub) in ``held`` until ``release()``.
+        self.hold = None
+        self.held = []
         from playwright.sync_api import sync_playwright
         self.pw = sync_playwright().start()
         self.addCleanup(self.pw.stop)
@@ -100,6 +103,9 @@ class TonightPageTests(ConnectorCase):
                     self.hub.sweep()
             if req.method == "POST":
                 body = json.loads(req.post_data_buffer or b"{}") if u.path == cmd else {}
+                if body and self.hold and self.hold(body):
+                    self.held.append(route)
+                    return None
                 if body:
                     self.posts.append(body.get("control"))
                 r = self.client.generic("POST", full, req.post_data_buffer or b"",
@@ -120,6 +126,23 @@ class TonightPageTests(ConnectorCase):
             if j.get("command_id"):
                 data = json.dumps(self.rewrite(j)).encode()
         route.fulfill(status=r.status_code, body=data, headers={"content-type": r.get("Content-Type", "text/html")})
+
+    def release(self):
+        """Answer the held command POSTs now (the hub reaches them only now)."""
+        self.hold = None
+        held, self.held = self.held, []
+        for route in held:
+            self._handle(route)
+
+    def pump_until(self, page, cond, timeout=20):
+        deadline = time.monotonic() + timeout
+        while not cond() and time.monotonic() < deadline:
+            page.wait_for_timeout(100)
+        self.assertTrue(cond(), f"posts={self.posts} held={len(self.held)} answers={self.answers[-6:]}")
+
+    @staticmethod
+    def is_start(body):
+        return body.get("control") == "gemstone_preview" and bool((body.get("value") or {}).get("start"))
 
     def _ticket(self, req):
         return {"ticket": str(self.hub.ticket(req["key"], req["control"], req["value"],
@@ -327,6 +350,77 @@ class TonightPageTests(ConnectorCase):
         text, cls = self._undo_with_tub({})
         self.assertIn("The house is back to", text)
         self.assertEqual(cls, "g-toast")
+
+    # -- r3 HIGH: leaving Create before the preview answers claims nothing until a restore does -------
+
+    def _try_held(self, hold):
+        """Open Create, tap Show on house with ``hold`` holding the matching command POSTs unanswered (the page
+        sends to one light at a time, so one is held at a time)."""
+        page = self.open()
+        page.evaluate("() => { location.hash = '#create'; }")
+        page.wait_for_selector("#c-show", state="visible")
+        self.hold = hold
+        page.click("#c-show")
+        return page
+
+    def test_leaving_before_the_preview_answers_waits_then_undoes_it(self):
+        page = self._try_held(self.is_start)
+        self.pump_until(page, lambda: len(self.held) == 1)
+        page.evaluate("() => { location.hash = '#tonight'; }")
+        page.wait_for_timeout(2000)
+        # Nothing has been applied that could be restored yet, so nothing is restored and nothing is claimed.
+        self.assertNotIn("back to", page.evaluate(TOAST) or "")
+        self.assertNotIn("gemstone_undo", self.posts)
+        self.release()  # the previews land; the page now undoes them by their correlation id
+        self.wait(page, "() => /back to/.test(document.getElementById('gs-toast-text').textContent)")
+        self.assertEqual(self.posts.count("gemstone_undo"), 2, self.answers)
+        self.assertNotIn("gemstone_power", self.posts)
+
+    def test_a_preview_that_never_applied_is_not_undone_and_claims_nothing(self):
+        page = self._try_held(self.is_start)
+        self.pump_until(page, lambda: len(self.held) == 1)
+        page.evaluate("() => { location.hash = '#tonight'; }")
+        page.wait_for_timeout(1000)
+
+        def refuse(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            if rec.get("control") == "gemstone_preview":
+                return dict(j, state="refused", reason="busy", final=True)
+            return j
+        self.rewrite = refuse
+        self.release()
+        page.wait_for_timeout(3000)
+        self.assertIsNone(page.evaluate(TOAST))  # the house never changed: nothing to say about it
+        self.assertNotIn("gemstone_undo", self.posts)
+        self.assertNotIn("gemstone_power", self.posts)
+
+    def test_leaving_during_a_live_push_waits_for_it_before_the_undo(self):
+        page = self._try_held(None)
+        page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
+        page.wait_for_timeout(1500)
+        self.hold = lambda body: body.get("control") == "gemstone_preview"  # the next (live) preview
+        page.evaluate("() => { const p = document.getElementById('c-picker'); p.value = '#00ff00';"
+                      " p.dispatchEvent(new Event('input')); }")
+        self.pump_until(page, lambda: len(self.held) == 1)
+        page.evaluate("() => { location.hash = '#tonight'; }")
+        page.wait_for_timeout(1500)
+        # An undo sent now would be overtaken by the live preview landing after it.
+        self.assertNotIn("gemstone_undo", self.posts)
+        self.release()
+        self.wait(page, "() => /back to/.test(document.getElementById('gs-toast-text').textContent)")
+        last_preview = max(i for i, c in enumerate(self.posts) if c == "gemstone_preview")
+        self.assertGreater(self.posts.index("gemstone_undo"), last_preview)
+
+    def test_a_kept_try_whose_start_fails_still_says_so(self):
+        page = self._try_held(self.is_start)
+        self.pump_until(page, lambda: len(self.held) == 1)
+        page.click("#c-keep")
+
+        def fail_start(j):
+            return dict(j, state="refused", reason="busy", final=True)
+        self.rewrite = fail_start
+        self.release()
+        self.wait(page, "() => /reach the lights/.test(document.getElementById('gs-toast-text').textContent)")
 
     # -- r1 #4: every light refused because control is paused --------------------------------------
 

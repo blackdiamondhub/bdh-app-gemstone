@@ -73,8 +73,8 @@
   async function cmd(ids, control, value, correlation) {
     const res = await Core.command(cmdDeps, S.controllers, ids, control, value, correlation);
     const sum = Core.summarize(res.results);
-    if (sum.level === 'fail') throw new Error(sum.text);
-    if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true });
+    if (sum.level === 'fail') throw Object.assign(new Error(sum.text), { correlation: res.correlation });
+    if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true, correlation: res.correlation });
     if (sum.level === 'partial') toast(sum.text, true);
     // Sent, and Gemstone didn't say it applied: say so, not "done". Callers keep this toast: their own
     // words ("Autopilot on", "The house is back…") follow only when it's not ``sent``.
@@ -1564,8 +1564,10 @@
     list.forEach((c) => { c.state = { on: true, pattern: Object.assign({ name: C.design.name }, pat) }; });
     pending++;
     T.at = Date.now();
-    try { await cmd(ids, 'gemstone_preview', { spec: spec() }); } catch (e) { fail(e); }
+    const live = C.liveP = cmd(ids, 'gemstone_preview', { spec: spec() });
+    try { await live; } catch (e) { fail(e); }
     finally {
+      if (C.liveP === live) C.liveP = null;
       pending--;
       if (T) T.at = Date.now();
       C.pushing = false;
@@ -1597,15 +1599,22 @@
     tryIdle();
     renderView();
     pending++;
+    const t = T;
+    // The start keeps what each controller was doing; Back undoes it by this correlation id. endTry
+    // waits on ``t.started``: leaving before it answers still undoes it, once there is something to undo.
+    t.started = cmd(ids, 'gemstone_preview', { spec: spec(), start: true }).then((r) => { t.undo = r.correlation; });
     try {
-      // The start keeps what each controller was doing; Back undoes it by this correlation id.
-      const r = await cmd(ids, 'gemstone_preview', { spec: spec(), start: true });
-      if (T) T.undo = r.correlation;
+      await t.started;
     } catch (e) {
-      const t = T; T = null;
-      if (t) { clearTimeout(t.timer); t.before.forEach(([c, st]) => { c.state = st; }); }
-      renderView();
-      toast('Couldn\u2019t reach the lights', true, { label: 'Try again', onTap: startTry });
+      if (!t.ended) {  // endTry waits on this start and speaks for it; otherwise (trying, or kept) say so here
+        if (T === t) {
+          T = null;
+          clearTimeout(t.timer);
+          t.before.forEach(([c, st]) => { c.state = st; });
+          renderView();
+        }
+        toast('Couldn\u2019t reach the lights', true, { label: 'Try again', onTap: startTry });
+      }
     } finally {
       pending--;
       if (!pending) refreshSoon(2000);
@@ -1624,19 +1633,31 @@
     clearTimeout(t.timer);
     clearTimeout(C.liveT);
     T = null;
-    // "The house is back" only when every targeted controller came back. Only "Sent" back (Gemstone
-    // didn't say it applied): that toast. Anything less always says so: some or all not sent (red), or
-    // not confirmed (amber: the lights may not have changed). Never silent.
-    let outcome = 'back';
+    t.ended = true;
+    // Nothing is claimed until a reply says so. "The house is back" only when the restore came back ok on
+    // every targeted controller; only "Sent" back (Gemstone didn't say it applied): that toast. A failed
+    // restore always says so: not sent (red) or not confirmed (amber). A start that never applied changed
+    // nothing, so nothing is sent and nothing is said about the house.
+    let outcome = null;
     if (revert) {
       const list = t.ids.map(ctrlById).filter(Boolean);
       t.before.forEach(([c, st]) => { c.state = st; });
       renderView();
       pending++;
       try {
+        // Wait for the start (it carries the undo handle) and any live push still in flight: a restore
+        // sent before they answer would be overtaken by the preview landing after it.
+        let applied = true;
+        if (t.started) {
+          await t.started.catch((e) => {
+            applied = !!(e && e.unconfirmed);  // refused or failed outright: nothing changed
+            if (e && e.unconfirmed && e.correlation) t.undo = e.correlation;
+          });
+        }
+        if (C.liveP) await C.liveP.catch(() => {});
         let r = null;
         if (t.undo) r = await cmd(t.ids, 'gemstone_undo', { of: t.undo });
-        else if (!t.prevOn && list.length) r = await cmd(t.ids, 'power', false);
+        else if (applied && !t.prevOn && list.length) r = await cmd(t.ids, 'power', false);
         if (r) outcome = r.level === 'ok' ? 'back' : r.level === 'sent' ? 'sent' : 'not_sent';
       } catch (e) { outcome = e && e.unconfirmed ? 'unconfirmed' : 'not_sent'; }
       finally { pending--; if (!pending) refreshSoon(2000); }
@@ -1649,7 +1670,7 @@
     } else if (told && outcome === 'sent') {
       toast([saved, Core.SENT_TEXT],
         false, { label: 'Show it again', onTap: () => { if (view !== 'create') location.hash = '#create'; startTry(); } });
-    } else if (told) {
+    } else if (told && outcome === 'back') {
       toast([saved, 'The house is back to ', { b: t.prevOn ? t.prevName : 'off' }, '.'],
         false, { label: 'Show it again', onTap: () => { if (view !== 'create') location.hash = '#create'; startTry(); } });
     }
