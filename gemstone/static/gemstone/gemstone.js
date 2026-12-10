@@ -73,19 +73,24 @@
   async function cmd(ids, control, value, correlation) {
     const res = await Core.command(cmdDeps, S.controllers, ids, control, value, correlation);
     const sum = Core.summarize(res.results);
-    if (sum.level === 'fail') throw new Error(sum.text);
-    if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true });
+    if (sum.level === 'fail') throw Object.assign(new Error(sum.text), { correlation: res.correlation, results: res.results });
+    if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true, correlation: res.correlation, results: res.results });
     if (sum.level === 'partial') toast(sum.text, true);
+    // Sent, and Gemstone didn't say it applied: say so, not "done". Callers keep this toast: their own
+    // words ("Autopilot on", "The house is back…") follow only when it's not ``sent``.
+    if (sum.level === 'sent') toast(sum.text, false);
+    res.level = sum.level;
     return res;
   }
   // Account-wide changes (Autopilot, schedules) go to one connected controller, as one
-  // command. The Plan tab and the Autopilot card send theirs through this.
+  // command. The Plan tab and the Autopilot card send theirs through this. The result row has
+  // ``sent`` when the hub's final word was "Sent" (the toast already says so).
   async function cmdAnchor(control, value) {
     const a = Core.anchor(S.controllers);
     if (!a) throw new Error('Waiting to connect');
     return (await cmd([a], control, value)).results[0];
   }
-  window.GemstoneCmd = { anchor: cmdAnchor };
+  window.GemstoneCmd = { anchor: cmdAnchor, admin: () => !!S.admin };
   const connectedIds = (ids) => ids.filter((id) => { const c = (S.controllers || []).find((x) => x.id === id); return c && c.connected; });
   function fmtTime(d) {
     if (!(d instanceof Date)) d = new Date(d);
@@ -99,22 +104,26 @@
   const pretty = (name) => name.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
 
   // ------------------------------------------------------------ toast + popover
-  let toastTimer = null;
   // ``action`` = { label, onTap } adds a button (e.g. "Show it again") and keeps the toast up longer.
+  // ``err``: true = red (not sent), 'warn' = amber (not confirmed: it may have changed).
   function toast(parts, err, action) {
     const t = $('gs-toast'), tx = $('gs-toast-text'), b = $('gs-toast-act');
     tx.textContent = '';
     (Array.isArray(parts) ? parts : [parts]).forEach((p) => {
-      if (p && typeof p === 'object') tx.appendChild(h('b', '', p.b));
+      if (p && typeof p === 'object' && p.line) tx.appendChild(h('span', 'g-tline', p.line));  // second line
+      else if (p && typeof p === 'object') tx.appendChild(h('b', '', p.b));
       else tx.appendChild(document.createTextNode(String(p)));
     });
-    t.classList.toggle('err', !!err);
+    t.classList.toggle('err', !!err && err !== 'warn' && err !== 'sent');
+    t.classList.toggle('warn', err === 'warn');
+    t.classList.toggle('sent', err === 'sent');  // final "Sent": neutral grey with the i (not green, not red)
     b.hidden = !action;
     b.onclick = action ? () => { t.hidden = true; action.onTap(); } : null;
     if (action) b.textContent = action.label;
-    t.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.hidden = true; }, action ? 8000 : 4000);
+    // How long it stays (UX): failures 10 s; "Sent" with what to check, or a toast with a button to act
+    // on, 8 s; a one-line success 4 s. A tap closes it; a finger or pointer on it holds it.
+    const kind = err && err !== 'sent' ? (err === 'warn' ? 'warn' : 'err') : err === 'sent' || action ? 'sent' : 'ok';
+    Core.showToast(t, Core.TOAST_MS[kind]);
   }
   // "Not confirmed" isn't a failure (it may have changed): no red.
   const fail = (e) => toast(e.message || String(e), !(e && e.unconfirmed));
@@ -459,7 +468,10 @@
     try {
       const s = await api(url('state'));
       if (pending) return;
+      // A change Gemstone confirmed stays on the hero until a reading taken after it says otherwise.
+      Core.applyHeld(s.controllers, HELD);
       S = s;
+      schedSent = null;  // a reading of Gemstone's schedule replaces a schedule change only sent
       fixSel();
       checkTry();
       renderView();
@@ -470,11 +482,21 @@
   // spinner) while the change is out; the hero keeps what the lights were last seen doing until
   // they're seen to change. The pill says where the change is (GemstoneCore.resultPill).
   let W = null; // { ids, on, pattern }: sent, not yet seen
+  // { cid: { on, pattern, at } }: changes Gemstone confirmed, shown until a later reading (GemstoneCore.applyHeld).
+  const HELD = {};
+  // The confirmation's time follows "Confirmed by Gemstone Lights" on the wall, never on a phone.
+  const PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px)') : { matches: false };
+  function confirmedTime(results) {
+    if (PHONE.matches) return '';
+    const at = results.filter((x) => x.confirmed && x.at).map((x) => x.at)[0];
+    return fmtTime(at ? new Date(at * 1000) : new Date());
+  }
   let resTimer = null, resTok = 0;
   function showResult(r) {
     const el = $('t-res');
     if (!el) return;
     clearTimeout(resTimer);
+    if (!r) { el.hidden = true; $('t-hero').classList.remove('g-res', 'g-res2'); return; }
     el.className = 't-res ' + r.tone;
     el.querySelector('b').textContent = r.pill;
     el.querySelector('span').textContent = r.line || '';
@@ -494,9 +516,12 @@
   }
   const wantOf = (c) => (W && c && W.ids.includes(c.id)
     ? { on: W.on, pattern: W.pattern || (c.state && c.state.pattern) } : (c && c.state) || {});
+  // Only the newest Tonight change's answer moves the lights' state (a second tap while one is out):
+  // an older one's answer, superseded or not, never does.
+  let wantTok = 0;
   async function sendWant(list, want, control, value) {
     const me = { ids: list.map((c) => c.id), on: !!want.on, pattern: want.pattern || null };
-    const tok = ++resTok;
+    const tok = ++resTok, wt = ++wantTok;
     W = me;
     showResult(Core.resultPill('accepted'));
     renderView();
@@ -507,18 +532,26 @@
     let res = { results: [] };
     try { res = await Core.command(deps, S.controllers, me.ids, control, value); } catch (e) { /* not sent */ }
     pending--;
-    // Each light seen to change: now that's a fact for it. The others keep the last state they
-    // were seen in, so the hero and each light's card agree with what the lights showed.
-    const seenIds = new Set(res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)));
+    // Each light seen to change, or that Gemstone confirmed changed (final): now that's what it
+    // shows. The others keep the last state they were seen in, so the hero and each light's card
+    // agree with what the lights showed. A confirmed one is held until a later reading.
+    const done = wt === wantTok ? res.results.filter((x) => x.state === 'observed' || x.state === 'confirmed') : [];
+    const seenIds = new Set(done.map((x) => String(x.id)));
     list.forEach((c) => {
-      if (seenIds.has(String(c.id))) c.state = Object.assign({}, c.state, { on: me.on }, me.pattern ? { pattern: me.pattern } : {});
+      if (!seenIds.has(String(c.id))) return;
+      const was = c.state || {};
+      c.state = Object.assign({}, was, { on: me.on }, me.pattern ? { pattern: me.pattern } : {});
+      const row = done.find((x) => String(x.id) === String(c.id));
+      if (row.confirmed) HELD[String(c.id)] = { on: me.on, pattern: me.pattern || was.pattern || null, at: row.at };
+      else delete HELD[String(c.id)];
     });
     if (W === me) W = null;
     if (tok === resTok) {
-      const r = Core.resultFor(res.results, Core.seenWords(me.on, me.pattern || ((list[0] || {}).state || {}).pattern));
+      const r = Core.resultFor(res.results, Core.seenWords(me.on, me.pattern || ((list[0] || {}).state || {}).pattern),
+        confirmedTime(res.results));
       const shell = res.results.find((x) => x.code === 'no_shell');
-      if (shell) r.line = shell.error; // outside the hub's page: say where to open it
-      showResult(r);
+      if (r && shell) r.line = shell.error; // outside the hub's page: say where to open it
+      showResult(r);  // null (replaced by a change from elsewhere): no pill
     }
     renderView();
     if (!pending) refreshSoon(2000);
@@ -816,7 +849,7 @@
   }
 
   // ------------------------------------------------------------ tonight
-  let bright = null, brightTimer = null, brightLive = false;
+  let bright = null, brightTimer = null, brightLive = false, brightTok = 0;
   // The brightness last set on this pattern: the slider stays there (it never moves back on its
   // own) until another pattern plays.
   let brightSet = null; // { pct, pid }
@@ -904,14 +937,45 @@
     const m = Math.max(1, Math.round(ms / 60e3)), hh = Math.floor(m / 60);
     return (hh ? hh + 'h ' : '') + (m % 60) + 'm';
   }
+  let schedBusy = 0;  // schedule changes not yet handed to the lights (accepted, not dispatched)
+  // A schedule change the hub handed to Gemstone ("Sent"; Gemstone doesn't confirm schedules): the chip
+  // shows it, framed by the Sent toast, until the next reading of Gemstone's schedule (UX).
+  let schedSent = null;
+  const schedShown = () => (schedSent && S.schedule ? applySched(clone(S.schedule), schedSent) : S.schedule);
+  // The schedule being edited (the sunset stepper), not sent yet. ``S.schedule`` is only ever what Gemstone
+  // was read as or what the hub answered for: the chip never shows a request as if it were the schedule.
+  let schedDraft = null;
+  // ``body`` (a schedule change) applied to a schedule copy ``sc``: the same rule for a draft and an answer.
+  function applySched(sc, body) {
+    if ('dark' in body) sc.dark = body.dark ? { until: '' } : null;
+    if ('off_time' in body) sc.off_time = body.off_time;
+    if ('on_offset' in body) {
+      sc.on_offset = body.on_offset;
+      if (sc.on_time !== 'sunrise') sc.on_time = 'sunset';
+      if (sc.sunset) { const t = atToday(sc.sunset); t.setMinutes(t.getMinutes() + sc.on_offset); sc.on_at = hhmm(t); }
+    }
+    return sc;
+  }
+  // The chip's first line and its caret. While a change is out the caret's place holds the spinner (UX):
+  // the label stays, the chip keeps its size.
+  function schedLabel(text) {
+    const a = $('t-sched-a');
+    a.textContent = text + ' ';
+    const c = h('span', 't-caret' + (schedBusy ? ' busy' : ''), schedBusy ? '' : '▾');
+    c.setAttribute('aria-hidden', 'true');
+    a.appendChild(c);
+  }
   function renderSched() {
-    const sc = S.schedule, sn = S.schedule_now, b = $('t-sched');
+    const sc = schedShown(), sn = S.schedule_now, b = $('t-sched');
+    // A schedule change out to the lights: the chip spins until the hub answers (nothing is claimed yet).
+    b.classList.toggle('busy', !!schedBusy);
+    b.setAttribute('aria-busy', schedBusy ? 'true' : 'false');
     // A schedule that has the lights now or later tonight owns the pill, not Autopilot.
     if (sn && sn.until) {
       b.hidden = false;
       b.classList.remove('off');
       const now = new Date(), until = new Date(sn.until), starts = sn.starts ? new Date(sn.starts) : null;
-      $('t-sched-a').textContent = (starts ? fmtTime(starts) : 'Now') + ' → ' + fmtTime(until) + ' ▾';
+      schedLabel((starts ? fmtTime(starts) : 'Now') + ' → ' + fmtTime(until));
       $('t-sched-b').textContent = '\u{1F4C5} ' + sn.name + ' \u00b7 '
         + (starts ? 'on at ' + fmtTime(starts) : 'off in ' + leftTxt(until - now));
       return;
@@ -920,12 +984,13 @@
     if (!sc) return;
     b.classList.toggle('off', !!sc.dark);
     if (sc.dark) {
-      $('t-sched-a').textContent = '🌙 Schedule off ▾';
-      $('t-sched-b').textContent = "Lights won't come on";
+      // "Lights stay off tonight" is for tonight only (the connector keeps them off until morning).
+      schedLabel('🌙 Off tonight');
+      $('t-sched-b').textContent = 'Comes on again tomorrow';
       return;
     }
     const off = offAt(sc);
-    $('t-sched-a').textContent = onLabel(sc) + ' → ' + (off ? fmtTime(off) : '—') + ' ▾';
+    schedLabel(onLabel(sc) + ' → ' + (off ? fmtTime(off) : '—'));
     const now = new Date(), on = sc.on_at ? atToday(sc.on_at) : null;
     let sub;
     if (!sc.autopilot) sub = 'Autopilot is off';
@@ -941,7 +1006,14 @@
   const guestAfter = (sc) => core.guestAfter(sc, S.guest_fallback);
   const offOptions = (sc) => core.offTimeOptions(sc, { admin: !!S.admin, guestFallback: S.guest_fallback });
   function buildSched(p) {
-    const sc = S.schedule, sn = S.schedule_now;
+    buildSchedRows(p);
+    // While a change is out to the lights its controls stay where they were put, and wait.
+    p.setAttribute('aria-busy', schedBusy ? 'true' : 'false');
+    if (schedBusy) p.querySelectorAll('button, select').forEach((x) => { x.disabled = true; });
+  }
+  function buildSchedRows(p) {
+    // While a change is out the popover shows the schedule as it is (busy), not the request.
+    const sc = (!schedBusy && schedDraft) || schedShown(), sn = S.schedule_now;
     if (sn && sn.until) {
       p.appendChild(h('div', 'g-schh', '')).appendChild(h('b', '', '\u{1F4C5} ' + sn.name));
       p.appendChild(h('div', 'g-schn', (sn.starts ? 'Runs tonight ' + fmtTime(new Date(sn.starts)) : 'Running now')
@@ -951,7 +1023,9 @@
       return;
     }
     const hd = h('div', 'g-schh');
-    hd.appendChild(h('b', '', 'Schedule'));
+    const hb = hd.appendChild(h('b', '', 'Schedule'));
+    // The phone's popover covers the chip: its heading spins instead while a change is out (UX).
+    if (schedBusy) { const sp = h('span', 'g-spin g-schspin'); sp.setAttribute('aria-hidden', 'true'); hb.appendChild(sp); }
     const tg = h('button', 'g-tg' + (sc.dark ? '' : ' on'));
     tg.setAttribute('aria-label', sc.dark ? 'Schedule off tonight' : 'Schedule on');
     tg.appendChild(h('span', 'g-sw'));
@@ -996,55 +1070,143 @@
   function redrawSched() {
     if (!pop.hidden && pop.classList.contains('g-schp')) { pop.textContent = ''; buildSched(pop); }
   }
-  let nudgeT = null, nudgeFrom = null;
+  let nudgeT = null;
   function nudgeOffset(d) {
-    const sc = S.schedule;
-    if (nudgeFrom == null) nudgeFrom = clone(sc);
-    sc.on_offset = clamp(sc.on_offset + d, OFF_MIN, OFF_MAX);
-    if (sc.on_time !== 'sunrise') sc.on_time = 'sunset';
-    if (sc.sunset) { const t = atToday(sc.sunset); t.setMinutes(t.getMinutes() + sc.on_offset); sc.on_at = hhmm(t); }
+    if (schedBusy) return;
+    // The stepper edits a draft; the chip keeps the schedule as it is until the hub answers.
+    const sc = schedDraft || (schedDraft = clone(schedShown()));
+    applySched(sc, { on_offset: clamp(sc.on_offset + d, OFF_MIN, OFF_MAX) });
     // A guest's off time must stay after the new on time: snap to the first valid option.
     if (!S.admin && sc.off_time && nightMin(sc.off_time) <= nightMin(guestAfter(sc))) {
       const first = offOptions(sc)[0];
       if (first) sc.off_time = first;
     }
-    renderSched(); redrawSched();
+    redrawSched();
     clearTimeout(nudgeT);
     nudgeT = setTimeout(() => {
-      const prev = nudgeFrom; nudgeFrom = null;
-      const body = { on_offset: sc.on_offset };
-      if (sc.off_time !== prev.off_time) body.off_time = sc.off_time;
-      setSchedule(body, prev);
+      const want = schedDraft; schedDraft = null;
+      if (!want) return;
+      const body = { on_offset: want.on_offset };
+      if (want.off_time !== schedShown().off_time) body.off_time = want.off_time;
+      setSchedule(body);
     }, 700);
   }
-  async function setSchedule(body, prev) {
-    prev = prev || clone(S.schedule);
-    const before = ctrls().map((c) => [c, c.state]);
-    if ('off_time' in body) { S.schedule.off_time = body.off_time; toast(['Lights go off at ', { b: fmtTime(atToday(body.off_time)) }]); }
-    if ('on_offset' in body && S.schedule.on_at) toast(['Lights come on at ', { b: fmtTime(atToday(S.schedule.on_at)) }]);
+  // Tonight's schedule and "Lights stay off tonight". The chip and popover keep showing the schedule as
+  // it is, with a spinner (schedBusy), until the hub hands the change to Gemstone; nothing is claimed
+  // before that. Then (UX): the spinner stops, the popover comes back, the chip shows the change framed
+  // by the neutral "Sent" toast (Gemstone doesn't confirm schedules). A later answer replaces it: done
+  // (one line, the usual words), red "Not sent" / "Try again." (or the P1 paused words), amber "Not
+  // confirmed", and the chip goes back. The hero shows the lights off only for a light seen or confirmed
+  // off, like a play.
+  function schedSentToast(body) {
+    const sc = applySched(clone(S.schedule || {}), body), fmt = (t) => fmtTime(atToday(t));
+    let what, at;
     if ('dark' in body) {
-      S.schedule.dark = body.dark ? { until: '' } : null;
-      if (body.dark) ctrls().forEach((c) => { c.state = Object.assign({}, c.state, { on: false }); });
-      toast(body.dark ? "Lights stay off tonight" : 'Schedule back on');
+      at = sc.on_at;
+      what = body.dark ? 'Lights stay off tonight' : 'Lights come on at ' + (at ? fmt(at) : 'sunset');
+    } else if ('on_offset' in body) {
+      at = sc.on_at;
+      what = 'Lights come on at ' + (at ? fmt(at) : 'sunset');
+    } else {
+      at = body.off_time;
+      what = 'Lights go off at ' + fmt(at);
     }
-    renderView(); redrawSched();
+    let check = Core.checkLightsAt(at, hhmm(new Date()), fmt);
+    // Staying off once tonight's on time has passed (UX): the lights should be off already.
+    if (body.dark && Core.stayOffPassed(at, hhmm(new Date()))) check = 'Check that the lights are off now.';
+    // The phone: "Sent" / "Check the lights at 9 PM." (no room for the rest).
+    toast(PHONE.matches ? [{ b: 'Sent' }, { line: check }]
+      : [{ b: 'Sent' }, ' \u00b7 ' + what, { line: Core.NO_SCHED_ACK + check }], 'sent');
+  }
+  // Only the newest schedule change's result counts (a guest can edit again once one is Sent): an older
+  // one's answer, superseded or not, never touches the chip, the schedule or the toasts.
+  let schedGen = 0;
+  async function setSchedule(body) {
+    clearTimeout(nudgeT);
+    schedDraft = null;
+    const mine = {}, gen = ++schedGen, newest = () => gen === schedGen;
+    let busy = true, told = false;
+    const unbusy = () => { if (busy) { busy = false; schedBusy--; } };
+    const sent = () => {
+      unbusy();
+      if (!newest()) return;
+      schedSent = Object.assign({}, schedSent, body, { _by: mine });
+      if (!told) { told = true; schedSentToast(body); }
+      renderView(); redrawSched();
+    };
+    // Handed to Gemstone (dispatched, still pending): "Sent" now; a later answer can still replace it.
+    const deps = Object.assign({}, cmdDeps, {
+      onState: (st) => { if (Core.pendingPhase(st) === 'dispatched') sent(); },
+    });
+    schedBusy++;
     pending++;
+    renderView(); redrawSched();
+    let res = null;
     try {
       if ('dark' in body) {
-        await cmd(connectedIds(ctrls().map((c) => c.id)), 'gemstone_dark_tonight', !!body.dark);
+        res = await Core.command(deps, S.controllers, connectedIds(ctrls().map((c) => c.id)),
+          'gemstone_dark_tonight', !!body.dark);
       } else {
         const a = Core.anchor(S.controllers);
-        if (!a) throw new Error('Waiting to connect');
-        const v = {};
-        if ('on_offset' in body) v.on_offset = body.on_offset;
-        if ('off_time' in body) v.off_time = body.off_time;
-        await cmd([a], 'gemstone_tonight', v);
+        if (a) {
+          const v = {};
+          if ('on_offset' in body) v.on_offset = body.on_offset;
+          if ('off_time' in body) v.off_time = body.off_time;
+          res = await Core.command(deps, S.controllers, [a], 'gemstone_tonight', v);
+        }
       }
-    } catch (e) {
-      S.schedule = prev;
-      before.forEach(([c, st]) => { c.state = st; });
-      fail(e);
-    } finally { pending--; renderView(); redrawSched(); if (!pending) refreshSoon(2000); }
+    } finally { unbusy(); pending--; }
+    const results = (res && res.results) || [];
+    const drop = () => { if (schedSent && schedSent._by === mine) schedSent = null; };
+    if (!newest()) {
+      // A newer change is out or answered: this answer is stale. The next reading reconciles.
+      if (!pending) refreshSoon(2000);
+      return;
+    }
+    const phase = Core.resultPhase(results);
+    if (phase === 'superseded') {
+      // Replaced by a change from elsewhere: claim nothing; the next reading shows what won.
+      drop();
+      renderView(); redrawSched();
+      if (!pending) refreshSoon(0);
+      return;
+    }
+    const done = results.filter((x) => x.state === 'observed' || x.state === 'confirmed');
+    if (body.dark) {
+      done.forEach((row) => {
+        const c = ctrlById(row.id);
+        if (!c) return;
+        c.state = Object.assign({}, c.state, { on: false });
+        if (row.confirmed) HELD[String(c.id)] = { on: false, pattern: null, at: row.at };
+        else delete HELD[String(c.id)];
+      });
+    }
+    if (!res) {
+      drop();
+      toast('Waiting to connect', true);
+    } else if (phase === 'seen' || phase === 'confirmed') {
+      drop();
+      if (S.schedule) applySched(S.schedule, body);
+      // Done: one line, the usual words (UX: no "Confirmed by" on a schedule).
+      if ('dark' in body) toast(body.dark ? 'Lights stay off tonight' : 'Schedule back on');
+      else if ('off_time' in body) toast(['Lights go off at ', { b: fmtTime(atToday(body.off_time)) }]);
+      else if (S.schedule && S.schedule.on_at) toast(['Lights come on at ', { b: fmtTime(atToday(S.schedule.on_at)) }]);
+    } else if (phase === 'sent') {
+      sent();  // an older hub's final dispatched, or the hub's final word after the pending one
+    } else {
+      drop();
+      const r = Core.resultFor(results);
+      const shell = results.find((x) => x.code === 'no_shell');
+      if (shell) r.line = shell.error;  // outside the hub's page: say where to open it
+      if (r.tone === 'warn') {
+        // It may or may not have taken: the schedule's words, not the lights' (UX).
+        r.line = PHONE.matches ? 'Check the schedule, then try again.'
+          : 'The schedule may not have changed. Check it, then try again.';
+      }
+      toast([{ b: r.pill }, { line: r.line }], r.tone === 'warn' ? 'warn' : true);
+    }
+    renderView(); redrawSched();
+    if (!pending) refreshSoon(2000);
   }
 
   // Autopilot's event tonight (a holiday or a game): its patterns, folded away until asked for.
@@ -1425,7 +1587,7 @@
         const pp = lit[0].state.pattern;
         brightSet = pp ? { pct, pid: pp.id } : null;
         // The slider stays where it was put; the pill says whether the lights took it.
-        const tok = ++resTok;
+        const tok = ++resTok, bt = ++brightTok;
         showResult(Core.resultPill('accepted'));
         pending++;
         const deps = Object.assign({}, cmdDeps, {
@@ -1434,9 +1596,10 @@
         let res = { results: [] };
         try { res = await Core.command(deps, S.controllers, lit.map((c) => c.id), 'brightness_pct', pct); } catch (e) { /* not sent */ }
         pending--;
-        const seenIds = new Set(res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)));
+        // Only the newest brightness change's answer moves the lights' state.
+        const seenIds = new Set(bt === brightTok ? res.results.filter((x) => x.state === 'observed').map((x) => String(x.id)) : []);
         lit.forEach((c) => { if (seenIds.has(String(c.id)) && c.state.pattern) c.state.pattern.brightness = Math.round(pct * 255 / 100); });
-        if (tok === resTok) showResult(Core.resultFor(res.results, 'Brightness ' + pct + '%'));
+        if (tok === resTok) showResult(Core.resultFor(res.results, 'Brightness ' + pct + '%', confirmedTime(res.results)));
         if (!pending) refreshSoon(2000);
       }, 300);
     };
@@ -1537,8 +1700,10 @@
     list.forEach((c) => { c.state = { on: true, pattern: Object.assign({ name: C.design.name }, pat) }; });
     pending++;
     T.at = Date.now();
-    try { await cmd(ids, 'gemstone_preview', { spec: spec() }); } catch (e) { fail(e); }
+    const live = C.liveP = cmd(ids, 'gemstone_preview', { spec: spec() });
+    try { await live; } catch (e) { fail(e); }
     finally {
+      if (C.liveP === live) C.liveP = null;
       pending--;
       if (T) T.at = Date.now();
       C.pushing = false;
@@ -1570,15 +1735,22 @@
     tryIdle();
     renderView();
     pending++;
+    const t = T;
+    // The start keeps what each controller was doing; Back undoes it by this correlation id. endTry
+    // waits on ``t.started``: leaving before it answers still undoes it, once there is something to undo.
+    t.started = cmd(ids, 'gemstone_preview', { spec: spec(), start: true }).then((r) => { t.undo = r.correlation; });
     try {
-      // The start keeps what each controller was doing; Back undoes it by this correlation id.
-      const r = await cmd(ids, 'gemstone_preview', { spec: spec(), start: true });
-      if (T) T.undo = r.correlation;
+      await t.started;
     } catch (e) {
-      const t = T; T = null;
-      if (t) { clearTimeout(t.timer); t.before.forEach(([c, st]) => { c.state = st; }); }
-      renderView();
-      toast('Couldn\u2019t reach the lights', true, { label: 'Try again', onTap: startTry });
+      if (!t.ended) {  // endTry waits on this start and speaks for it; otherwise (trying, or kept) say so here
+        if (T === t) {
+          T = null;
+          clearTimeout(t.timer);
+          t.before.forEach(([c, st]) => { c.state = st; });
+          renderView();
+        }
+        toast('Couldn\u2019t reach the lights', true, { label: 'Try again', onTap: startTry });
+      }
     } finally {
       pending--;
       if (!pending) refreshSoon(2000);
@@ -1597,19 +1769,49 @@
     clearTimeout(t.timer);
     clearTimeout(C.liveT);
     T = null;
+    t.ended = true;
+    // Nothing is claimed until a reply says so. "The house is back" only when the restore came back ok on
+    // every targeted controller; only "Sent" back (Gemstone didn't say it applied): that toast. A failed
+    // restore always says so: not sent (red) or not confirmed (amber). A start that never applied changed
+    // nothing, so nothing is sent and nothing is said about the house.
+    let outcome = null;
     if (revert) {
       const list = t.ids.map(ctrlById).filter(Boolean);
       t.before.forEach(([c, st]) => { c.state = st; });
       renderView();
       pending++;
       try {
-        if (t.undo) await cmd(t.ids, 'gemstone_undo', { of: t.undo });
-        else if (!t.prevOn && list.length) await cmd(t.ids, 'power', false);
-      } catch (e) { fail(e); }
+        // Wait for the start (it carries the undo handle) and any live push still in flight: a restore
+        // sent before they answer would be overtaken by the preview landing after it.
+        let applied = true;
+        if (t.started) {
+          await t.started.catch((e) => {
+            applied = !!(e && e.unconfirmed);  // refused or failed outright: nothing changed
+            if (e && e.unconfirmed && e.correlation) t.undo = e.correlation;
+          });
+        }
+        if (C.liveP) await C.liveP.catch(() => {});
+        let r = null;
+        if (t.undo) r = await cmd(t.ids, 'gemstone_undo', { of: t.undo });
+        else if (applied && !t.prevOn && list.length) r = await cmd(t.ids, 'power', false);
+        if (r) outcome = r.level === 'ok' ? 'back' : r.level === 'sent' ? 'sent'
+          : r.level === 'superseded' ? null : 'not_sent';  // replaced by a newer change: say nothing
+      } catch (e) { outcome = e && e.unconfirmed ? 'unconfirmed' : 'not_sent'; }
       finally { pending--; if (!pending) refreshSoon(2000); }
     } else renderView();
-    if (told) {
-      toast([C.dirty || C.id ? 'Your design was saved. ' : '', 'The house is back to ', { b: t.prevOn ? t.prevName : 'off' }, '.'],
+    const isSaved = !!(C.dirty || C.id);
+    const saved = isSaved ? 'Your design was saved. ' : '';
+    // A failed restore: the failure word first, then "Your design is saved." when it is (UX).
+    const after = (line) => (isSaved ? 'Your design is saved. ' : '') + line;
+    if (outcome === 'not_sent') {
+      toast([{ b: 'Not sent' }, { line: after('Try again.') }], true);
+    } else if (outcome === 'unconfirmed') {
+      toast([{ b: 'Not confirmed' }, { line: after('The lights may not have changed. Check them, then try again.') }], 'warn');
+    } else if (told && outcome === 'sent') {
+      toast([saved, Core.SENT_TEXT],
+        false, { label: 'Show it again', onTap: () => { if (view !== 'create') location.hash = '#create'; startTry(); } });
+    } else if (told && outcome === 'back') {
+      toast([saved, 'The house is back to ', { b: t.prevOn ? t.prevName : 'off' }, '.'],
         false, { label: 'Show it again', onTap: () => { if (view !== 'create') location.hash = '#create'; startTry(); } });
     }
   }

@@ -44,6 +44,14 @@ from . import (  # noqa: F401
 
 log = logging.getLogger(__name__)
 
+#: The controls with no sensor to check them against (``observe=None``): when Gemstone positively
+#: acknowledged every write (a transaction id for play/on-off, a timer read back), the result is
+#: ``Confirmed`` ("Confirmed by Gemstone Lights"); otherwise ``Accepted`` (a final "Sent"). Power and
+#: brightness wait for a reading.
+CONFIRMS = frozenset(name for name, c in contract.GEMSTONE_LIGHTS.controls.items() if c.observe is None)
+#: SDK 0.67's ``Confirmed``; on 0.66 these stay ``Accepted`` (the hub there has no confirmed result).
+_CONFIRMED = getattr(ap, "Confirmed", None)
+
 #: Undo tokens by (controller id, correlation id), from a play or a "Show on house" start.
 _undo: dict[tuple[str, str], str] = {}
 _undo_order: list[tuple[str, str]] = []
@@ -309,4 +317,9 @@ def execute(appliance, cmd):
         core.actor.reset(token)
         from . import worker
         worker.poke()
+    if permit.confirmed and cmd.control in CONFIRMS and _CONFIRMED is not None:
+        # Gemstone acknowledged every vendor write for it (send.has_tx / send.landed). These controls have
+        # no sensor to check them against (observe=None), so this is the result. A reply without the
+        # acknowledgment, or an effect only on the connector's own state, stays Accepted.
+        return _CONFIRMED("Gemstone took the change.")
     return ap.Accepted("Sent to the lights.")

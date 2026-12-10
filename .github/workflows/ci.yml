@@ -11,7 +11,7 @@ jobs:
     with:
       app_id: gemstone
       # The appliance model (execute, register) is in 0.66.0bN until v0 has it.
-      sdk_ref: v0.66.0b3
+      sdk_ref: v0.67.0b2
 
   js:
     runs-on: ubuntu-latest

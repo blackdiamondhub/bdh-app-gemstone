@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -362,16 +363,22 @@ def names(ids) -> str:
 
 def state(cid: str) -> dict:
     async def fetch(client):
+        # When Gemstone was asked (before the answer, so never later than the state it describes). It stays
+        # with the cached copy: a report's ``sampled_at`` is this, never when the copy was packaged.
+        read_at = time.time()
         s = await client.device_state(cid)
         return {"on": bool(s.on_state),
                 "pattern": pattern_json(s.pattern) if s.pattern else None,
-                "raw": copy.deepcopy(s.pattern.raw) if s.pattern and s.pattern.raw else None}
+                "raw": copy.deepcopy(s.pattern.raw) if s.pattern and s.pattern.raw else None,
+                "read_at": read_at}
     return cloud.read(f"state:{cid}", 15, fetch)
 
 
 def public_state(cid: str) -> dict:
     s = state(cid)
-    return {"on": s["on"], "pattern": s["pattern"]}
+    # ``read_at``: when Gemstone was asked, so the page knows a reading is newer than a change Gemstone
+    # confirmed (and replaces it) or older (a cached copy, and doesn't).
+    return {"on": s["on"], "pattern": s["pattern"], "read_at": s.get("read_at")}
 
 
 async def _all_folder_patterns(client) -> list:

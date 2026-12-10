@@ -123,6 +123,9 @@ class FakeGemstone:
         self.delay = 0.0
         self.timers = {}
         self.pending = {}  # cid -> change the controller hasn't applied yet
+        # deviceControl replies: a transaction id, as Gemstone's; "" is what pygemstone returns for a 200
+        # without one (no ``data``/``txId``): sent, not acknowledged.
+        self.tx_reply = lambda op, cid: f"tx-{op}-{cid}-{len(self.writes)}"
 
     @staticmethod
     def _fp(folder, data, created, fav=False):
@@ -178,11 +181,13 @@ class FakeGemstone:
     async def set_on_state(self, cid, on):
         await self._write("on", cid, on)
         self.states[cid]["onState"] = on
+        return self.tx_reply("on", cid)
 
     async def play_pattern(self, cid, pattern):
         cloud_pattern_id(pattern.id)
         await self._write("play", cid, pattern.name)
         self.states[cid].update(onState=True, pattern=dict(pattern.to_api()))
+        return self.tx_reply("play", cid)
 
     async def save_folder(self, folder_id, body):
         await self._write("save_folder", folder_id, body["name"])
@@ -1481,6 +1486,33 @@ class LightsSwitchTests(SimpleTestCase):
             self.assertGreater(len(used), 10, name)
             self.assertEqual(sorted(used - have), [], name)
 
+    def test_only_the_newest_changes_answer_moves_the_lights_state(self):
+        """Reviewer r5: an older Tonight/brightness answer (superseded or not) never writes the shown state."""
+        js = (ROOT / "static/gemstone/gemstone.js").read_text(encoding="utf-8")
+        self.assertRegex(js, r"const done = wt === wantTok \? res\.results\.filter")
+        self.assertRegex(js, r"new Set\(bt === brightTok \? res\.results\.filter")
+        self.assertEqual(len(re.findall(r"\+\+brightTok", js)), 1)
+        self.assertEqual(len(re.findall(r"\+\+wantTok", js)), 1)
+
+    def test_a_superseded_plan_or_autopilot_change_claims_nothing(self):
+        plan = (ROOT / "static/gemstone/plan.js").read_text(encoding="utf-8")
+        self.assertIn("if (!r.superseded) toast(", plan)
+        self.assertIn("r.final || r.superseded ? 0 : 4000", plan)
+        ap = (ROOT / "static/gemstone/autopilot.js").read_text(encoding="utf-8")
+        self.assertIn("if (msg && !(res && (res.sent || res.superseded))) toast(msg);", ap)
+
+    def test_every_gemstone_toast_uses_the_one_shared_timer(self):
+        """UX r6: the page's one toast has one timer (GemstoneCore.showToast) whichever script shows it, so no
+        script's own timer cuts another's toast short or skips the result-toast times."""
+        for name in ("gemstone.js", "autopilot.js", "plan.js"):
+            js = (ROOT / "static/gemstone" / name).read_text(encoding="utf-8")
+            with self.subTest(script=name):
+                self.assertRegex(js, r"\.showToast\(t, \w+\.TOAST_MS\[")
+                self.assertNotRegex(js, r"setTimeout\(\(\) => \{ t\.hidden = true; \}")
+        plan = (ROOT / "static/gemstone/plan.js").read_text(encoding="utf-8")
+        self.assertIn("text === C.SENT_TEXT ? 'sent' : 'ok'", plan)  # "Sent. Check the lights…": 8 s
+
+
 class LayoutRunNameTests(Fresh, TestCase):
     """Runs aren't named any more; the UI sends whatever and the server numbers them."""
 
@@ -1658,6 +1690,20 @@ class OptimisticUiTests(SimpleTestCase):
             self.assertIn("sendWant(", self.body(name), name)
         sched = self.body("setSchedule")
         self.assertLess(sched.index("pending++"), sched.index("await "))
+
+    def test_a_schedule_change_claims_nothing_before_the_hub_answers(self):
+        # The schedule's controls stay where they were put and spin (schedBusy) while it's out; its toast
+        # and the hero's "Lights off" come only from the hub's answer (page tests hold that answer).
+        sched = self.body("setSchedule")
+        first_await = sched.index("await ")
+        self.assertLess(sched.index("schedBusy++"), first_await)
+        self.assertNotIn("toast(", sched[:first_await])
+        self.assertNotIn("on: false", sched[:first_await])
+        self.assertIn("Core.resultFor(results)", sched)
+        # The request is never written into the displayed schedule before the hub answers (reviewer r4).
+        self.assertNotRegex(sched[:first_await], r"S\.schedule(\.\w+)?\s*=[^=]")
+        # "Sent" (and the chip showing the change) only once the hub handed it to Gemstone (UX).
+        self.assertIn("Core.pendingPhase(st) === 'dispatched'", sched)
 
     def test_poll_does_not_overwrite_a_pending_write(self):
         self.assertRegex(self.js, r"if \(pending\) return;")

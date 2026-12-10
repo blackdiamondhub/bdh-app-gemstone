@@ -90,14 +90,14 @@ def _turn_on(cid, fn, *, guest: bool, now=None) -> None:
             now = _local_now(now)
             send.take()
             arm_until([cid], guest_deadline(now), now, guest=True, keep_earlier=True)
-        send.write(fn, invalidate=(f"state:{cid}",), cid=cid)
+        send.write(fn, invalidate=(f"state:{cid}",), cid=cid, ack=send.has_tx)
 
 
 def _turn_off(cid, *, clear: bool) -> None:
     """Turn ``cid`` off under its lock; ``clear``: then drop the rules seen before the write, only those."""
     with controller_lock(cid):
         seen = rules_for(cid) if clear else []
-        send.write(lambda c: c.set_on_state(cid, False), invalidate=(f"state:{cid}",), cid=cid)
+        send.write(lambda c: c.set_on_state(cid, False), invalidate=(f"state:{cid}",), cid=cid, ack=send.has_tx)
         for rule_id in seen:
             clear_until_if(cid, rule_id)
 

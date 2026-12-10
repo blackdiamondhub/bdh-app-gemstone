@@ -31,7 +31,6 @@
     if (!r.ok) throw new Error(j.error || ('Something went wrong (' + r.status + ')'));
     return j;
   }
-  let toastT = null;
   function toast(text, err) {
     const t = $('gs-toast');
     if (!t) return;
@@ -39,9 +38,11 @@
     const act = $('gs-toast-act');
     if (act) act.hidden = true;
     t.classList.toggle('err', !!err);
-    t.hidden = false;
-    clearTimeout(toastT);
-    toastT = setTimeout(() => { t.hidden = true; }, err ? 6000 : 3000);
+    t.classList.remove('warn', 'sent');  // a grey Sent or amber toast before it
+    // How long it stays and the tap/hold rules: GemstoneCore.showToast. "Sent. Check the lights…" has
+    // something to act on: the Sent time.
+    const C = window.GemstoneCore;
+    C.showToast(t, C.TOAST_MS[err ? 'err' : text === C.SENT_TEXT ? 'sent' : 'ok']);
   }
 
   // ------------------------------------------------------------ formatting
@@ -121,9 +122,11 @@
     showBusy(value.op);
     try {
       const r = await window.GemstoneCmd.anchor('gemstone_timer_edit', value);
-      toast(r.final ? DONE[value.op] : DOING[value.op]);
+      // Done only when Gemstone said so (confirmed); a final "dispatched" was sent, not confirmed. Replaced
+      // by a newer change (superseded): no word; the reload shows what won.
+      if (!r.superseded) toast(r.sent ? window.GemstoneCore.SENT_TEXT : r.final ? DONE[value.op] : DOING[value.op]);
       clearTimeout(pollT);
-      pollT = setTimeout(() => { if (!$('v-plan').hidden) load(); }, r.final ? 0 : 4000);
+      pollT = setTimeout(() => { if (!$('v-plan').hidden) load(); }, r.final || r.superseded ? 0 : 4000);
       return true;
     } catch (e) {
       toast(e.message, true);

@@ -52,7 +52,16 @@ class _Permit:
         self.check = check
         self.writes = writes  # None: any number (a schedule edit)
         self.sent = 0
+        self.acked = 0  # writes whose reply carried that endpoint's positive acknowledgment
         self.passed = False
+
+    @property
+    def confirmed(self):
+        """Gemstone positively acknowledged everything this command did: at least one vendor write, and
+        every write sent came back with its endpoint's acknowledgment (:func:`write`'s ``ack``). A command
+        whose effect is only the connector's own state (Keep On, ending Lights off tonight) took the permit with
+        :func:`take` and sent nothing, so it is never confirmed."""
+        return self.sent > 0 and self.acked == self.sent
 
     def _account(self):
         try:
@@ -113,8 +122,27 @@ def take():
         permit()
 
 
-def write(fn, *, invalidate=(), cid=None, label=None):
-    """``cloud.write`` in the running operation, with the current command's permit if there is one."""
+def write(fn, *, invalidate=(), cid=None, label=None, ack=None):
+    """``cloud.write`` in the running operation, with the current command's permit if there is one.
+
+    ``ack(reply)`` says whether the reply is that endpoint's positive acknowledgment (:func:`has_tx`,
+    :func:`landed`); without one, the write is sent but never counts toward ``Confirmed``.
+    """
     permit = _permit.get()
-    return cloud.write(fn, invalidate=invalidate, before=(lambda: permit(write=True)) if permit else None,
-                       cid=cid, label=label)
+    out = cloud.write(fn, invalidate=invalidate, before=(lambda: permit(write=True)) if permit else None,
+                      cid=cid, label=label)
+    if permit is not None and ack is not None and ack(out):
+        permit.acked += 1
+    return out
+
+
+def has_tx(reply) -> bool:
+    """``deviceControl`` (play, on/off): Gemstone acknowledges with a transaction id. The client answers
+    :func:`cloud.tx_id` (``""`` when the reply had none, was null or blank): sent, but not acknowledged.
+    The text ``"None"``/``"null"`` (what an unchecked ``str(None)`` gives) is never an id either."""
+    return isinstance(reply, str) and reply.strip().lower() not in ("", "none", "null")
+
+
+def landed(reply) -> bool:
+    """Timers: the writer returns True only after reading the timer back in its new state."""
+    return reply is True

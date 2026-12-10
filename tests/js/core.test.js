@@ -96,6 +96,168 @@ test('offTimeOptions: admins get 5 PM to 3 AM in night order', () => {
   assert.ok(opts.indexOf('23:45') < opts.indexOf('00:00'));
 });
 
+test('checkLightsAt: when to look after a schedule Gemstone does not confirm; tomorrow once it passed', () => {
+  const f = (t) => 'T' + t;
+  assert.equal(core.NO_SCHED_ACK, "Gemstone doesn't confirm schedules. ");
+  assert.equal(core.checkLightsAt('21:00', '10:00', f), 'Check the lights at T21:00.');
+  assert.equal(core.checkLightsAt('21:00', '20:59', f), 'Check the lights at T21:00.');
+  assert.equal(core.checkLightsAt('21:00', '21:00', f), 'Check the lights tomorrow at T21:00.');
+  assert.equal(core.checkLightsAt('21:00', '23:30', f), 'Check the lights tomorrow at T21:00.');
+  // after midnight is later in the night, both ways
+  assert.equal(core.checkLightsAt('01:00', '23:30', f), 'Check the lights at T01:00.');
+  assert.equal(core.checkLightsAt('22:00', '00:30', f), 'Check the lights tomorrow at T22:00.');
+  // No on time known yet: "at sunset" (UX), never a bare "Check the lights."
+  assert.equal(core.checkLightsAt('', '10:00', f), 'Check the lights at sunset.');
+  assert.equal(core.checkLightsAt(null, '23:30', f), 'Check the lights at sunset.');
+});
+
+test('a superseded change is stale: no outcome, no pill, and it never counts as done', () => {
+  const sup = { id: 'house', name: 'House', ok: false, superseded: true, state: 'failed', reason: 'superseded' };
+  const seen = { id: 'tub', name: 'Hot Tub', ok: true, state: 'observed' };
+  const bad = { id: 'tub', name: 'Hot Tub', ok: false, state: 'refused', error: 'x' };
+  assert.equal(core.resultPhase([sup]), 'superseded');
+  assert.equal(core.isStale([sup]), true);
+  assert.equal(core.resultFor([sup], 'Lights go off at 10 PM'), null);
+  assert.equal(core.resultPill('superseded'), null);
+  assert.deepEqual(core.summarize([sup]), { level: 'superseded', text: '' });
+  // Next to a real answer it isn't a success either (reviewer r6): the change never reached that light, so
+  // nothing claims every light did. It has no error words of its own: the partial words just name it.
+  assert.equal(core.resultPhase([sup, seen]), 'notsent');
+  assert.equal(core.isStale([sup, seen]), false);
+  assert.deepEqual(core.summarize([sup, seen]), { level: 'partial', text: "House didn't change." });
+  assert.equal(core.resultFor([sup, seen], 'Playing Sunset').line, 'Changed on Hot Tub. Couldn\u2019t send to House. Try again.');
+  assert.equal(core.resultPhase([sup, bad]), 'notsent');
+  assert.equal(core.resultFor([sup, bad]).line, 'Try again.', 'not "Changed on House": it never changed');
+  assert.equal(core.resultPhase([]), 'notsent');
+});
+
+test('mixed confirmed and superseded lights: never an unqualified success, in every aggregate (reviewer r6)', () => {
+  const sup = { id: 'tub', name: 'Hot Tub', ok: false, superseded: true, state: 'failed', reason: 'superseded' };
+  const conf = { id: 'house', name: 'House', ok: true, confirmed: true, state: 'confirmed', at: 1 };
+  const sent = { id: 'house', name: 'House', ok: false, sent: true, state: 'dispatched', final: true };
+  const unk = { id: 'house', name: 'House', ok: false, unconfirmed: true, state: 'timed_out', error: 'Not confirmed. Check the lights' };
+  for (const rows of [[conf, sup], [sup, conf]]) {
+    assert.equal(core.resultPhase(rows), 'notsent');
+    assert.notEqual(core.resultPill(core.resultPhase(rows)).tone, 'conf');
+    assert.equal(core.summarize(rows).level, 'partial');
+    assert.equal(core.summarize(rows).text, "Hot Tub didn't change.");
+    const r = core.resultFor(rows, 'Lights off');
+    assert.equal(r.pill, 'Not sent');
+    assert.equal(r.line, 'Changed on House. Couldn\u2019t send to Hot Tub. Try again.');
+  }
+  // Only sent on one, replaced on the other: neither "Sent" nor done.
+  assert.equal(core.summarize([sent, sup]).level, 'fail');
+  assert.equal(core.resultPhase([sent, sup]), 'notsent');
+  // Not confirmed on one, replaced on the other: not sent wins (the replaced one never went).
+  assert.equal(core.resultPhase([unk, sup]), 'notsent');
+  assert.equal(core.summarize([unk, sup]).level, 'partial');
+  // A replaced light next to a refusal: the refusal's words, the replaced one only named.
+  const refused = { id: 'house', name: 'House', ok: false, state: 'refused', error: 'Busy' };
+  assert.deepEqual(core.summarize([conf, refused, sup]).text, "House and Hot Tub didn't change: Busy");
+  // Every light replaced: still stale and silent.
+  assert.equal(core.resultPhase([sup, Object.assign({}, sup, { id: 'house', name: 'House' })]), 'superseded');
+});
+
+test('stayOffPassed: tonight\'s on time has passed (night order); unknown is never passed', () => {
+  assert.equal(core.stayOffPassed('16:45', '16:44'), false);
+  assert.equal(core.stayOffPassed('16:45', '16:45'), true);
+  assert.equal(core.stayOffPassed('16:45', '23:30'), true);
+  assert.equal(core.stayOffPassed('16:45', '01:00'), true, 'after midnight is later in the night');
+  assert.equal(core.stayOffPassed('16:45', '12:00'), false);
+  assert.equal(core.stayOffPassed(null, '23:30'), false);
+  assert.equal(core.stayOffPassed('', '23:30'), false);
+});
+
+// A fake toast element and clock for showToast.
+function toastBench() {
+  let t = 0, seq = 0;
+  const jobs = new Map();
+  const timers = { set: (f, ms) => { const id = ++seq; jobs.set(id, { f, at: t + ms }); return id; }, clear: (id) => jobs.delete(id) };
+  const el = new EventTarget();
+  el.hidden = true;
+  const tick = (ms) => {
+    const end = t + ms;
+    for (;;) {
+      const due = [...jobs.entries()].filter(([, j]) => j.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      t = due[1].at; jobs.delete(due[0]); due[1].f();
+    }
+    t = end;
+  };
+  const deps = { now: () => t, timers };
+  const fire = (type, target) => {
+    const e = new Event(type);
+    if (target) Object.defineProperty(e, 'target', { value: target });
+    el.dispatchEvent(e);
+  };
+  return { el, tick, deps, fire };
+}
+
+test('toast times (UX r6): one-line success 4 s, Sent with a line 8 s, Not confirmed / Not sent 10 s', () => {
+  assert.deepEqual(core.TOAST_MS, { ok: 4000, sent: 8000, warn: 10000, err: 10000 });
+  for (const [kind, ms] of Object.entries(core.TOAST_MS)) {
+    const b = toastBench();
+    core.showToast(b.el, ms, b.deps);
+    assert.equal(b.el.hidden, false, kind);
+    b.tick(ms - 1);
+    assert.equal(b.el.hidden, false, kind + ' still up just before its time');
+    b.tick(1);
+    assert.equal(b.el.hidden, true, kind + ' gone at its time');
+  }
+});
+
+test('showToast: the timer starts when it appears; a new toast restarts it (one timer for the page)', () => {
+  const b = toastBench();
+  core.showToast(b.el, 4000, b.deps);
+  b.tick(3000);
+  core.showToast(b.el, 10000, b.deps);  // e.g. autopilot's "Not saved" after a gemstone.js toast
+  b.tick(9999);
+  assert.equal(b.el.hidden, false, 'the older 4 s timer never cuts the newer toast short');
+  b.tick(1);
+  assert.equal(b.el.hidden, true);
+});
+
+test('showToast: a tap closes it; its own button does not (the button acts)', () => {
+  const b = toastBench();
+  core.showToast(b.el, 8000, b.deps);
+  b.fire('click', { closest: (s) => (s === 'button' ? {} : null) });
+  assert.equal(b.el.hidden, false, 'the action button handles its own tap');
+  b.fire('click', { closest: () => null });
+  assert.equal(b.el.hidden, true, 'a tap on the toast closes it');
+  // and nothing left over reopens or closes the next one early
+  core.showToast(b.el, 4000, b.deps);
+  b.tick(3999);
+  assert.equal(b.el.hidden, false);
+});
+
+test('showToast: a finger or pointer on it holds it; leaving picks up the time that was left', () => {
+  for (const [on, off] of [['pointerenter', 'pointerleave'], ['pointerdown', 'pointercancel']]) {
+    const b = toastBench();
+    core.showToast(b.el, 10000, b.deps);
+    b.tick(6000);
+    b.fire(on);
+    b.tick(60000);
+    assert.equal(b.el.hidden, false, on + ' holds it');
+    b.fire(off);
+    b.tick(3999);
+    assert.equal(b.el.hidden, false, 'the 4 s that were left, not a fresh 10 s cut short, not 0');
+    b.tick(1);
+    assert.equal(b.el.hidden, true);
+  }
+  // A new toast while a pointer is on it waits too, for its full time once the pointer leaves.
+  const b = toastBench();
+  core.showToast(b.el, 4000, b.deps);
+  b.fire('pointerenter');
+  core.showToast(b.el, 8000, b.deps);
+  b.tick(20000);
+  assert.equal(b.el.hidden, false);
+  b.fire('pointerleave');
+  b.tick(7999);
+  assert.equal(b.el.hidden, false);
+  b.tick(1);
+  assert.equal(b.el.hidden, true);
+});
+
 test('heroHidden matches the pinned bar observer', () => {
   const root = { top: 0, bottom: 1000, height: 1000 };
   const hero = (top, h) => ({ top, bottom: top + h, height: h });

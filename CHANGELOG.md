@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.3.0b3
+
+- Built for SDK 0.67.0b1 and still runs on 0.66 (same floor, `bdh-sdk>=0.66.0b3`). On 0.67:
+  - every report carries `sampled_at`, the time Gemstone was asked for that state (it stays with
+    the cached copy), so a power or brightness change settles as observed from a fresh reading;
+  - Confirmed needs Gemstone's own acknowledgment of every write the command made: a transaction id
+    for a play, preview, undo or Lights off tonight's turn-off, read from Gemstone's raw reply before
+    pygemstone turns it into text (its 0.3.0 makes a JSON null id the text "None"; our own client
+    subclass answers the checked id, so null, missing, blank or "None" is never an acknowledgment), and a read-back for a schedule edit. Anything less is Accepted, which the hub ends as a final "Sent": a reply without a
+    transaction id, a schedule edit that stopped partway, Tonight and Autopilot settings (Gemstone's
+    answer to those carries nothing to check), and Keep On and ending Lights off tonight (they change
+    only the app's own rules; Gemstone is never asked). Power and brightness still wait for the lights;
+  - the Tonight pill: a reading of the lights is the solid green pill; Gemstone's confirmation is an
+    outlined green pill with an outlined tick and a second line, "Confirmed by Gemstone Lights" (plus
+    the time on the wall), and the hero shows the confirmed pattern at once until a later reading;
+    a final "Sent" is a neutral grey pill with an info mark, "Check the lights to be sure.", and moves
+    nothing. Autopilot's "Autopilot on" and Create's "The house is back to …" are shown only when
+    Gemstone confirmed it for every light; an undo where a light wasn't sent reads red "Not sent" /
+    "Try again.", and one a light didn't confirm reads amber "Not confirmed" / "The lights may not
+    have changed. Check them, then try again." (never silent); when the design was saved, the second line starts
+    "Your design is saved." (after the failure word); after a final "Sent" the toast keeps saying "Sent";
+  - leaving Create (or idling out) before "Show on house" has answered waits for that answer, and
+    for any live preview still on its way, before putting the house back, so the restore is never
+    overtaken and never skipped. Nothing about the house is claimed until a restore's reply says so;
+    a preview Gemstone refused changed nothing, so nothing is sent and nothing is said;
+  - Tonight's schedule (on and off times) and "Lights stay off tonight" claim nothing until the hub
+    answers: the chip and the popover keep the old setting, with a spinner that never resizes the chip
+    and the controls disabled. Once the hub says Gemstone took it (dispatched), the spinner stops, the
+    chip shows the new setting framed by a neutral "Sent · Lights go off at 9 PM" / "Gemstone doesn't
+    confirm schedules. Check the lights at 9 PM." (phones: "Sent" / "Check the lights at 9 PM."; stay
+    off and back on name tonight's on time; "tomorrow at" once that time has passed; "at sunset" when
+    no on time is known, and back on then reads "Lights come on at sunset"). The spinner takes the
+    caret's place right after the chip's label (at least 24 px on the wall); while busy every popover
+    control is dimmed alike, the − and + included, and on a phone the popover's "Schedule" heading
+    spins too. "Lights stay off tonight" is tonight only, so the chip reads "Off tonight" / "Comes on
+    again tomorrow". A later refusal or failure replaces it and puts the chip back
+    (red "Not sent" / "Try again.", the paused words, or amber "Not confirmed" / "The schedule may not
+    have changed. Check it, then try again." (phones: "Check the schedule, then try again.")); the next schedule
+    reading replaces it too. Done is one line ("Lights go off at 9 PM"), no "Confirmed by". The hero
+    shows the lights off only for a light Gemstone confirmed or was seen off, as for a play;
+  - only the newest change's answer counts: a schedule edit made after an earlier one reached "Sent"
+    is never overwritten by the earlier one's later answer (done, refused or superseded), and the same
+    holds for a second play, power or brightness tap while the first is out. A change the hub
+    superseded (a newer one replaced it, here or elsewhere) is never a success: no toast, no pill, no
+    state written; the next reading shows what won;
+  - a change that reached only some of the lights is never a success for all of them: a light a newer
+    change replaced, next to one that answered, counts as not changed, so Lights off tonight, a play,
+    power, brightness or an undo with one light confirmed and the other replaced reads red "Not sent"
+    with the partial line ("Changed on House. Couldn’t send to Hot Tub. Try again."; an undo: "Try
+    again.") and never "Lights stay off tonight" or "The house is back". Only when every light was
+    replaced is the result silent;
+  - staying off once tonight's on time has passed says "Check that the lights are off now." (wall and
+    phone); before it, the on time as above;
+  - result toasts stay from the moment they show: a one-line done 4 s, "Sent" with what to check 8 s,
+    "Not confirmed" and "Not sent" 10 s. A tap closes one; while a finger or pointer is on it, it
+    stays. Tonight, Create, Autopilot and the Plan tab share one toast timer, so one never cuts
+    another's toast short;
+  - an Autopilot plan that didn't save says red "Not saved" / "Try again." (or the paused words for
+    the role), or amber "Not confirmed" / "The plan may not have saved. Check it, then try again.",
+    never the hub's own text;
+  - while appliance control is paused, admins read "Control is paused for maintenance."; guests read
+    the SDK's "Control is paused for now. Try again later.", on the Tonight pill too.
+- The command ticket carries the page's signed visitor id (SDK 0.67 `ap.ticket(request)`); nothing
+  changes in the app.
+- On SDK 0.66 (the fallback): its CommandResult has no `final`, so a dispatched result the hub has
+  already ended is polled until the page's time is up and then reads "Not confirmed. Check the lights"
+  instead of "Sent". Nothing is sent twice. 0.66 hubs never return Confirmed.
+- Rollout: the hub's visitor-id gate merges only after SDK 0.67.0 final and stable Gemstone and
+  PetKit images built on it are installed at both sites.
+- CI runs against SDK v0.67.0b2 (`sdk_ref`), so the observed-power tests run there.
+
 ## 0.3.0b2
 
 - The background worker survives any error in a poll (for example the hub restarting while the

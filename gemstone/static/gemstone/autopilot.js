@@ -28,16 +28,38 @@
     return mm ? hh + ':' + String(mm).padStart(2, '0') + ' ' + ap : hh + ' ' + ap;
   }
   const hhmm = (d) => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-  let toastT = null;
+  // ``text`` a string, or [head, line] (a bold head and a second line). ``err``: true = red, 'warn' = amber.
+  // How long it stays and the tap/hold rules: GemstoneCore.showToast (one timer for the page's toast).
   function toast(text, err) {
-    const t = $('gs-toast');
-    $('gs-toast-text').textContent = text;
-    t.classList.toggle('err', !!err);
-    t.hidden = false;
-    clearTimeout(toastT);
-    toastT = setTimeout(() => { t.hidden = true; }, 4000);
+    const t = $('gs-toast'), tx = $('gs-toast-text');
+    tx.textContent = '';
+    if (Array.isArray(text)) {
+      tx.appendChild(h('b', '', text[0]));
+      tx.appendChild(h('span', 'g-tline', text[1]));
+    } else tx.textContent = text;
+    t.classList.toggle('err', !!err && err !== 'warn');
+    t.classList.toggle('warn', err === 'warn');
+    t.classList.remove('sent');
+    const act = $('gs-toast-act');
+    if (act) act.hidden = true;
+    const C = window.GemstoneCore;
+    C.showToast(t, C.TOAST_MS[err ? (err === 'warn' ? 'warn' : 'err') : Array.isArray(text) ? 'sent' : 'ok']);
   }
 
+  // A save that failed, in the page's words (UX), never the hub's text: amber "Not confirmed" when it
+  // may have saved; red "Not saved" with the P1 words when control is paused; else red "Not saved" /
+  // "Try again.".
+  const PAUSED_ADMIN = 'Control is paused for maintenance.';
+  function failWords(e) {
+    if (e && e.unconfirmed) return [['Not confirmed', 'The plan may not have saved. Check it, then try again.'], 'warn'];
+    const rows = (e && e.results) || [];
+    if (rows.length && rows.every((r) => r.reason === 'paused')) {
+      const admin = window.GemstoneCmd && window.GemstoneCmd.admin ? window.GemstoneCmd.admin() : true;
+      const core = window.GemstoneCore || {};
+      return [['Not saved', admin ? PAUSED_ADMIN : (core.PAUSED_LINE || 'Control is paused for now. Try again later.')], true];
+    }
+    return [['Not saved', 'Try again.'], true];
+  }
   // Every control saves straight away: show the change, send it, put it back if it fails.
   let chain = Promise.resolve();
   function save(body, apply, msg) {
@@ -48,14 +70,16 @@
       try {
         // A hub command to one connected controller; then read back what Gemstone saved.
         if (!window.GemstoneCmd) throw new Error('Waiting to connect');
-        await window.GemstoneCmd.anchor('gemstone_autopilot', body);
+        const res = await window.GemstoneCmd.anchor('gemstone_autopilot', body);
         const r = await fetch(API, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
         const j = r.ok ? await r.json() : {};
         if (j.settings) A = j.settings;
-        if (msg) toast(msg);
+        // Only "Sent" (Gemstone didn't say it applied): the toast already says so; "Autopilot on" would
+        // claim more than anyone knows. Superseded (a newer change replaced it): nothing to claim either.
+        if (msg && !(res && (res.sent || res.superseded))) toast(msg);
       } catch (e) {
         A = before;
-        toast(e.message === 'Failed to fetch' ? "Can't reach the hub" : e.message, true);
+        toast.apply(null, failWords(e));
       }
       render();
     });
