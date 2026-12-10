@@ -10,9 +10,11 @@ import ast
 import contextlib
 import datetime as dt
 import itertools
+import json
 import pathlib
 import random
 import threading
+from unittest import skipUnless
 from unittest.mock import patch
 
 from bdh_sdk import appliances as ap
@@ -98,8 +100,10 @@ class ConnectorCase(Fresh, TestCase):
 
     def send(self, key, control, value, *, principal="admin", correlation_id=None):
         t = self.hub.ticket(key, control, value, principal=principal)
+        # SDK 0.67: a page ticket stands only with its session's visitor id (what ap.ticket(request) carries).
         res = self.hub._op_command({"key": key, "control": control, "value": value, "ticket": t,
-                                    "correlation_id": correlation_id})
+                                    "vid": getattr(t, "vid", ""), "correlation_id": correlation_id,
+                                    "reasons": getattr(ap, "REASONS_LEVEL", 1)})
         if not res.get("command_id"):
             return res.get("state"), res.get("reason")
         out = self.hub.status(res["command_id"])
@@ -171,7 +175,7 @@ class ExecuteTests(ConnectorCase):
             with self.subTest(control=control, value=value):
                 before = len(self.vendor.writes)
                 state, reason = self.send(key, control, value)
-                self.assertIn(state, ("dispatched", "observed"), reason)
+                self.assertIn(state, ("dispatched", "observed", "confirmed"), reason)
                 self.assertGreater(len(self.vendor.writes), before)
         self.assertEqual(self.vendor.violations, [])
         for cid, _ in self.hub.commands.items():
@@ -183,7 +187,7 @@ class ExecuteTests(ConnectorCase):
                          ("refused", "invalid_value"))
         self.assertEqual(self.vendor.writes, [])
         state, _ = self.send(h, "gemstone_tonight", {"on_offset": -20, "off_time": "22:00"})
-        self.assertIn(state, ("dispatched", "observed"))
+        self.assertIn(state, ("dispatched", "observed", "confirmed"))
         self.assertEqual(self.fake.events_raw["schedule"]["offTime"], "22:00")
         self.assertEqual(len(self.vendor.writes), 1)
 
@@ -192,11 +196,11 @@ class ExecuteTests(ConnectorCase):
         state, reason = self.send(h, "gemstone_preview", {"spec": {"colors": ["#ff0000"], "animation": "chase", "name": "Mine"},
                                                                   "start": True},
                                   correlation_id="try-1")
-        self.assertIn(state, ("dispatched", "observed"), reason)
+        self.assertIn(state, ("dispatched", "observed", "confirmed"), reason)
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Mine")
         self.assertEqual(self.send(h, "gemstone_undo", {"of": "other"}), ("refused", "invalid_value"))
         state, _ = self.send(h, "gemstone_undo", {"of": "try-1"})
-        self.assertIn(state, ("dispatched", "observed"))
+        self.assertIn(state, ("dispatched", "observed", "confirmed"))
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Warm white")
         self.assertEqual(self.send(h, "gemstone_undo", {"of": "try-1"}), ("refused", "invalid_value"))  # once
 
@@ -225,7 +229,7 @@ class ExecuteTests(ConnectorCase):
         h = self.keys["house"]
         self.hub.share(h)
         state, _ = self.send(h, "power", True, principal="guest")
-        self.assertIn(state, ("dispatched", "observed"))
+        self.assertIn(state, ("dispatched", "observed", "confirmed"))
         self.assertTrue(core.until()["guest"])  # a guest's lights go off by the guest deadline
         for control, value in (("gemstone_autopilot", {"enabled": False}),
                                ("gemstone_timer_edit", {"op": "delete", "id": "t-house"})):
@@ -236,10 +240,154 @@ class ExecuteTests(ConnectorCase):
 
     def test_brightness_on_lights_that_are_off_still_takes_the_permit(self):
         state, _ = self.send(self.keys["tub"], "brightness_pct", 50)  # the tub is off
-        self.assertIn(state, ("dispatched", "observed"))
+        self.assertIn(state, ("dispatched", "observed", "confirmed"))
         self.assertEqual(self.sent(), [])
         cid = next(iter(self.hub.commands))
         self.assertEqual(self.hub.writes_permitted(cid), 1)
+
+
+SDK067 = hasattr(ap, "Confirmed")
+
+
+@skipUnless(SDK067, "SDK 0.67: Confirmed, sampled_at and the visitor id")
+class Sdk067Tests(ConnectorCase):
+    """Gemstone 0.3.0b3 on SDK 0.67 (plan-delta-h2 §13.7, §13.9; M8 vid gate)."""
+
+    def setUp(self):
+        super().setUp()
+        self.keys = self.connect("house", "tub")
+        self.fake.writes.clear()
+
+    def reports(self, key):
+        return [r for r in self.hub.reports if r["op"] == "report" and r.get("key") == key]
+
+    def test_the_contract_controls_without_a_sensor_are_the_ones_confirmed(self):
+        self.assertEqual(write.CONFIRMS, {"gemstone_play", "gemstone_preview", "gemstone_undo", "gemstone_keep_on",
+                                          "gemstone_dark_tonight", "gemstone_tonight", "gemstone_autopilot",
+                                          "gemstone_timer_edit"})
+        self.assertNotIn("power", write.CONFIRMS)
+        self.assertNotIn("brightness_pct", write.CONFIRMS)
+
+    def test_a_class_c_action_gemstone_took_is_confirmed(self):
+        h, t = self.keys["house"], self.keys["tub"]
+        for key, control, value in (
+            (h, "gemstone_play", {"pattern": "p-ours"}),
+            (h, "gemstone_preview", {"spec": {"colors": ["#ff0000"], "animation": "chase"}}),
+            (t, "gemstone_dark_tonight", True),
+            (h, "gemstone_tonight", {"on_offset": -20, "off_time": "22:00"}),
+        ):
+            with self.subTest(control=control):
+                self.assertEqual(self.send(key, control, value), ("confirmed", None))
+
+    def test_power_waits_for_the_lights_it_is_never_confirmed_by_the_app(self):
+        answers = []
+        real = self.hub.ack
+        with patch.object(self.hub, "ack", lambda aid, answer: (answers.append(answer), real(aid, answer))[1]):
+            states = [self.send(self.keys["tub"], "power", on)[0] for on in (False, True)]
+            self.assertTrue(self.sent(), "power wrote to the lights")
+            self.send(self.keys["house"], "gemstone_play", {"pattern": "p-ours"})
+        self.assertNotIn("confirmed", states)
+        self.assertEqual([(a or {}).get("result") for a in answers], ["accepted", "accepted", "confirmed"])
+
+    def test_a_class_c_action_that_wrote_nothing_is_only_sent(self):
+        """Confirmed is Gemstone's word on a write it took; with no write there is nothing it took."""
+        with patch.object(write, "_run", lambda cid, cmd, admin: None):
+            state, _ = self.send(self.keys["house"], "gemstone_play", {"pattern": "p-ours"})
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(state, "dispatched")
+
+    def test_a_write_that_sent_nothing_is_not_confirmed(self):
+        """Brightness on lights that are off takes the permit and writes nothing: not a vendor success."""
+        state, _ = self.send(self.keys["tub"], "brightness_pct", 50)
+        self.assertNotEqual(state, "confirmed")
+        self.assertEqual(self.sent(), [])
+
+    def test_a_refused_action_is_not_confirmed(self):
+        self.assertEqual(self.send(self.keys["house"], "gemstone_play", {"pattern": "nope"})[0], "refused")
+
+    def test_every_report_carries_when_gemstone_was_asked(self):
+        h = self.keys["house"]
+        cloud.forget()
+        worker.sync_once()
+        r = self.reports(h)[-1]
+        self.assertIs(r["report_sample_time"], True)
+        self.assertEqual(r["sampled_at"], core.state("house")["read_at"])
+        self.assertLessEqual(r["sampled_at"], r["observed_at"])
+
+    def test_a_cached_state_reports_its_read_time_not_when_it_was_packaged(self):
+        h = self.keys["house"]
+        cloud.forget()
+        with patch.object(core.time, "time", return_value=1_000_000.0):
+            core.state("house")  # Gemstone asked "then"
+        worker.report(h, "house")  # the cached copy, later
+        worker.sync_once()
+        for r in self.reports(h)[-2:]:
+            self.assertEqual(r["sampled_at"], 1_000_000.0)
+            self.assertGreater(r["observed_at"], 1_000_000.0)
+
+    def test_a_scheduled_report_carries_its_sample_time_too(self):
+        h = self.keys["house"]
+        cloud.forget()
+        worker.report(h, "house", cause="connector_schedule")
+        r = self.reports(h)[-1]
+        self.assertEqual(r["cause"], "connector_schedule")
+        self.assertEqual(r["sampled_at"], core.state("house")["read_at"])
+
+    def test_a_command_without_the_tickets_visitor_id_is_refused(self):
+        """M8 vid gate: the fake hub (like the real one) refuses a page ticket without its session's vid."""
+        h = self.keys["house"]
+        t = self.hub.ticket(h, "gemstone_play", {"pattern": "p-ours"})
+        res = self.hub._op_command({"key": h, "control": "gemstone_play", "value": {"pattern": "p-ours"},
+                                    "ticket": str(t), "reasons": ap.REASONS_LEVEL})
+        self.assertEqual((res.get("state"), res.get("reason")), ("refused", "bad_ticket"))
+        self.assertEqual(self.vendor.writes, [])
+
+    def test_paused_control_is_refused_paused_and_sends_nothing(self):
+        self.hub.paused = True
+        self.assertEqual(self.send(self.keys["house"], "gemstone_play", {"pattern": "p-ours"}), ("refused", "paused"))
+        self.assertEqual(self.vendor.writes, [])
+
+    # -- the page's backend (views.command): the ticket with its visitor id, and the words ----------------
+
+    def post_command(self, control, value, ticket):
+        from django.urls import reverse
+        return self.client.post(reverse("gemstone_command"),
+                                {"cid": "house", "control": control, "value": value, "bdh_ticket": str(ticket),
+                                 "request_id": "r1"}, content_type="application/json")
+
+    def test_the_view_sends_the_tickets_visitor_id(self):
+        value = {"pattern": "p-ours"}
+        t = self.hub.ticket(self.keys["house"], "gemstone_play", value, request_id="r1")
+        r = self.post_command("gemstone_play", value, t)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()["state"], r.json()["text"]["words"]), ("confirmed", "Done"))
+        self.assertEqual(r.json()["text"]["detail"], "Confirmed by Gemstone")
+
+    def test_the_view_refuses_a_ticket_from_another_visitor(self):
+        value = {"pattern": "p-ours"}
+        t = self.hub.ticket(self.keys["house"], "gemstone_play", value, request_id="r1", session="other")
+        with patch.object(ap, "_request_vid", lambda request, v: self.hub.vid("s1")):
+            r = self.post_command("gemstone_play", value, t)
+        self.assertEqual((r.json()["state"], r.json()["reason"]), ("refused", "bad_ticket"))
+        self.assertEqual(self.vendor.writes, [])
+
+    def test_paused_words_guest_and_admin(self):
+        from gemstone import views
+        res = ap.CommandResult("c1", "refused", "paused")
+        guest = views.result(res)["text"]
+        admin = views.result(res, admin=True)["text"]
+        self.assertEqual((guest["words"], guest["detail"]), ("Not sent", "Control is paused for now. Try again later."))
+        self.assertEqual((admin["words"], admin["detail"]), ("Not sent", "Control is paused for maintenance."))
+        for word in ("hub", "maintenance", "rollback"):
+            self.assertNotIn(word, json.dumps(guest).lower())
+
+    def test_a_final_dispatched_reads_sent_with_no_waiting_line(self):
+        from gemstone import views
+        final = views.result(ap.CommandResult("c1", "dispatched", None, ended=True))
+        pending = views.result(ap.CommandResult("c1", "dispatched", None))
+        self.assertEqual((final["final"], final["text"]["words"], final["text"]["detail"]), (True, "Sent", ""))
+        self.assertEqual(pending["text"]["detail"], "Waiting for the lights")
+        self.assertNotEqual(final["text"], pending["text"])
 
 
 class ReconnectTests(ConnectorCase):
@@ -273,7 +421,7 @@ class AccountPinTests(ConnectorCase):
     def queue(self, key, control, value):
         self.hub.auto_dispatch = False
         t = self.hub.ticket(key, control, value, principal="admin")
-        res = self.hub._op_command({"key": key, "control": control, "value": value, "ticket": t})
+        res = self.hub._op_command({"key": key, "control": control, "value": value, "ticket": t, "vid": getattr(t, "vid", "")})
         self.assertTrue(res.get("command_id"), res)
         return res["command_id"]
 
@@ -291,7 +439,7 @@ class AccountPinTests(ConnectorCase):
         cid = self.queue(self.keys["house"], "power", False)
         self.broker.secrets[("gemstone", "gemstone_password")] = "new-pw"
         self.hub.dispatch(cid)
-        self.assertIn(self.hub.status(cid).state, ("dispatched", "observed"))
+        self.assertIn(self.hub.status(cid).state, ("dispatched", "observed", "confirmed"))
         self.assertEqual(self.logins, ["me@example.com"] * len(self.logins))
 
     def test_settings_changed_during_the_reads_before_the_write(self):
@@ -458,7 +606,7 @@ class GuestCapTests(ConnectorCase):
         keys = self.connect("house", "tub")
         self.hub.share(keys["tub"])
         state, reason = self.send(keys["tub"], "gemstone_play", {"pattern": "p-ours"}, principal="guest")
-        self.assertIn(state, ("dispatched", "observed"), reason)
+        self.assertIn(state, ("dispatched", "observed", "confirmed"), reason)
         self.assertTrue(core.until_rules()["tub"]["guest"])
         self.assertNotIn("house", core.until_rules())
 
@@ -582,7 +730,7 @@ class OperationTests(ConnectorCase):
         fired = self.at_dispatch(self.other_login)
         state, reason = self.send(self.keys["house"], "power", False)
         self.assertEqual(fired, [1])
-        self.assertIn(state, ("dispatched", "observed"), reason)
+        self.assertIn(state, ("dispatched", "observed", "confirmed"), reason)
         self.assertGreaterEqual(len(self.clients), 2)
         # The one write went through the command's own client; the new one sent nothing.
         self.assertEqual(self.sent_by, [(1, "me@example.com", "set_on_state", ("house",))])
@@ -732,7 +880,7 @@ class OperationTests(ConnectorCase):
                                             "on_offset": -30, "off": "22:00"}}
         with patch.object(core, "check_save", check_save):
             state, reason = self.send(self.keys["house"], "gemstone_timer_edit", value)
-        self.assertIn(state, ("dispatched", "observed"), reason)
+        self.assertIn(state, ("dispatched", "observed", "confirmed"), reason)
         self.assertEqual([w[2] for w in self.sent_by], ["update_timer"])
         self.assertEqual(self.fake.ops("update_timer"), [("house", "t-house")])
         self.assertNotIn("tub", {a[0] for op in ("delete_timer", "update_timer", "create_timer")

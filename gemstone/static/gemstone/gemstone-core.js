@@ -280,7 +280,8 @@
   // schedule edit can take tens of seconds. Then it says "not confirmed" (it may have changed).
   const POLL_MS = [1000, 1000, 2000, 2000, 3000, 3000, 5000, 5000, 5000, 5000, 10000, 10000, 10000, 10000, 10000];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const FINAL = ['observed', 'timed_out', 'refused', 'failed'];
+  // ``confirmed`` (SDK 0.67): Gemstone said it applied a change the lights can't be read back for.
+  const FINAL = ['observed', 'confirmed', 'timed_out', 'refused', 'failed'];
 
   async function settle(deps, r) {
     if (!r || r.final || FINAL.includes(r.state) || !r.command_id || !deps.status) return r;
@@ -334,15 +335,18 @@
       waits.push(settle(deps, first).then((r) => {
         Object.assign(row, { state: r.state, reason: r.reason, command_id: r.command_id, final: r.final,
           text: r.text || null });
-        row.ok = r.state === 'observed' ||
+        row.ok = r.state === 'observed' || r.state === 'confirmed' ||
           // A newer change on the same control replaced it (a slider moved on): not an error.
           (r.state === 'failed' && r.reason === 'superseded');
+        // Sent, and that is the hub's final word (Gemstone's answer didn't say it applied): "Sent",
+        // never the pending "Sent · Waiting for the lights…", and never an error.
+        row.sent = !row.ok && r.state === 'dispatched' && r.final === true;
         // Sent, but the lights didn't show it in time: maybe changed, maybe not.
         row.unconfirmed = r.state === 'timed_out';
         if (row.unconfirmed) {
           const t = r.text || {};
           row.error = [t.words || 'Not confirmed', t.detail || 'Check the lights'].join('. ');
-        } else if (!row.ok) {
+        } else if (!row.ok && !row.sent) {
           const t = r.text || {};
           row.error = [t.words, t.detail].filter(Boolean).join('. ') || 'Not changed';
         }
@@ -358,8 +362,10 @@
   // (sent, the lights didn't show it) is its own outcome, never "didn't change".
   function summarize(results) {
     const ok = results.filter((r) => r.ok), unk = results.filter((r) => !r.ok && r.unconfirmed);
-    const bad = results.filter((r) => !r.ok && !r.unconfirmed);
-    if (!bad.length && !unk.length) return { level: 'ok', text: '' };
+    const bad = results.filter((r) => !r.ok && !r.unconfirmed && !r.sent);
+    if (!bad.length && !unk.length) {
+      return results.some((r) => r.sent) ? { level: 'sent', text: 'Sent to the lights.' } : { level: 'ok', text: '' };
+    }
     if (bad.length) {
       const first = bad[0].error || 'Not changed';
       if (!ok.length && !unk.length) return { level: 'fail', text: first };
@@ -379,9 +385,11 @@
     dispatched: { pill: 'Sent \u00b7 Waiting for the lights\u2026', line: '', tone: 'busy' },
     unconfirmed: { pill: 'Not confirmed', line: 'The lights may not have changed. Check them, then try again.', tone: 'warn' },
     notsent: { pill: 'Not sent', line: 'Try again.', tone: 'err' },
+    // Final: sent, and Gemstone's answer didn't say it applied. Not the pending pill's words or spinner.
+    sent: { pill: 'Sent', line: '', tone: 'sent' },
   };
   // How long a final pill stays (ms), unless the next action replaces it. Pending ones stay.
-  const PILL_MS = { ok: 4000, warn: 10000, err: 10000 };
+  const PILL_MS = { ok: 4000, sent: 4000, warn: 10000, err: 10000 };
   // A hub command state while it's pending: 'accepted' until the hub has sent it, then 'dispatched'.
   const pendingPhase = (state) => (state === 'dispatched' || state === 'sending' ? 'dispatched' : 'accepted');
   // One change's pending phase over all its commands: it never goes back ("sent" for one light
@@ -399,8 +407,9 @@
   function resultPhase(results) {
     if (!results || !results.length) return 'notsent';
     if (results.every((r) => r.ok)) return 'seen';
-    if (results.some((r) => !r.ok && !r.unconfirmed)) return 'notsent';
-    return 'unconfirmed';
+    if (results.some((r) => !r.ok && !r.unconfirmed && !r.sent)) return 'notsent';
+    if (results.some((r) => r.unconfirmed)) return 'unconfirmed';
+    return 'sent';
   }
   // The pill for a change to several lights: the worst outcome's pill; when the lights didn't
   // all end the same way, the second line says which did what ("Changed on House. Couldn't send
@@ -410,11 +419,15 @@
     const r = resultPill(phase, seen);
     if (phase === 'seen') return r;
     const ok = results.filter((x) => x.ok), unk = results.filter((x) => !x.ok && x.unconfirmed);
-    const bad = results.filter((x) => !x.ok && !x.unconfirmed);
-    if (!ok.length && !(unk.length && bad.length)) return r; // every light the same: the plain words
+    const bad = results.filter((x) => !x.ok && !x.unconfirmed && !x.sent);
+    const sent = results.filter((x) => x.sent);
+    // Every light the same: the plain words.
+    if (!ok.length && !sent.length && !(unk.length && bad.length)) return r;
+    if (!ok.length && !unk.length && !bad.length) return r;
     const names = (xs) => andList(xs.map((x) => x.name));
     const parts = [];
     if (ok.length) parts.push('Changed on ' + names(ok) + '.');
+    if (sent.length) parts.push('Sent to ' + names(sent) + '.');
     if (unk.length) parts.push(names(unk) + ' may not have changed.');
     if (bad.length) parts.push('Couldn\u2019t send to ' + names(bad) + '. Try again.');
     r.line = parts.join(' ');

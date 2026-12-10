@@ -20,6 +20,7 @@ on upgrade.
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import logging
 import os
 import threading
@@ -74,6 +75,11 @@ def _say(key, sig, active):
 
 def values(cid, online=True):
     """The ``lights/1`` + ``gemstone.lights/1`` sensors for controller ``cid``."""
+    return values_at(cid, online)[0]
+
+
+def values_at(cid, online=True):
+    """:func:`values` and when Gemstone was asked for them (``None`` when unknown)."""
     s = core.state(cid)
     raw = s.get("raw") or {}
     out = {"online": bool(online), "on": bool(s["on"])}
@@ -85,12 +91,23 @@ def values(cid, online=True):
         out["gemstone_pattern_id"] = str(pattern["id"])[:200]
     if pattern.get("name"):
         out["gemstone_pattern_name"] = str(pattern["name"])[:200]
-    return out
+    return out, s.get("read_at")
+
+
+#: SDK 0.67 reports carry when the vendor read the values; only those can settle a command (S16).
+SAMPLED = "sampled_at" in inspect.signature(ap.report).parameters
+
+
+def _report(key, vals, read_at, **kw):
+    """``ap.report`` with ``sampled_at`` = Gemstone's read time, on an SDK that takes it."""
+    if SAMPLED and read_at is not None:
+        kw["sampled_at"] = read_at
+    return ap.report(key, vals, **kw)
 
 
 def report(key, cid, online=True, *, cause=None, now=None):
-    vals = values(cid, online)
-    return ap.report(key, vals, cause=cause) if cause else ap.report(key, vals)
+    vals, read_at = values_at(cid, online)
+    return _report(key, vals, read_at, cause=cause) if cause else _report(key, vals, read_at)
 
 
 def sync_once(now=None):
@@ -121,14 +138,14 @@ def sync_once(now=None):
             continue
         connected[c["id"]] = reg.key
         try:
-            vals = values(c["id"], c.get("online", True))
+            vals, read_at = values_at(c["id"], c.get("online", True))
         except cloud.CloudError as exc:
             log.info("Gemstone state for %s unavailable (%s)", reg.key, type(exc).__name__)
         else:
             if not op.still_current():
                 log.info("Gemstone account changed during a poll; its results are dropped")
                 return {}
-            ap.report(reg.key, vals)
+            _report(reg.key, vals, read_at)
         _say(reg.key, OFFLINE, c.get("online") is False)
     snapshot.forget_missing(account, {c["id"] for c in ctrls})
     _forget_unconnected(set(connected.values()))

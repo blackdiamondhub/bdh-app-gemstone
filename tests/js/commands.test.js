@@ -365,3 +365,82 @@ test('command posts every light before waiting on any: a slow answer holds nothi
   const res = await done;
   assert.deepEqual(res.results.map((r) => [r.id, r.ok]), [['house', true], ['tub', true]]);
 });
+
+// -- SDK 0.67 terminal results (plan-delta-h2 §13.7 app-page gate) ---------------------------------------
+
+test('confirmed: the poller stops at once and the change is done (every class-C action)', async () => {
+  for (const control of ['gemstone_play', 'gemstone_preview', 'gemstone_undo', 'gemstone_keep_on',
+    'gemstone_dark_tonight', 'gemstone_tonight', 'gemstone_autopilot', 'gemstone_timer_edit']) {
+    // ``final`` left out on purpose: the state alone ends the wait (negative control: drop 'confirmed'
+    // from FINAL and this keeps polling until the time is up).
+    const d = pollingDeps({ state: 'confirmed' }, 1);
+    const res = await core.command(d, CTRLS, ['house'], control, {});
+    assert.equal(d.seen.length, 1, control);
+    const r = res.results[0];
+    assert.deepEqual([r.ok, r.sent, r.unconfirmed, r.state], [true, false, false, 'confirmed'], control);
+    assert.deepEqual(core.summarize(res.results), { level: 'ok', text: '' });
+    assert.equal(core.resultPhase(res.results), 'seen');
+  }
+});
+
+test('confirmed straight from the post needs no polling', async () => {
+  const d = deps({ house: { state: 'confirmed', final: true, command_id: 'c1' } });
+  let polled = 0;
+  d.status = async () => { polled += 1; return { state: 'confirmed', final: true }; };
+  const res = await core.command(d, CTRLS, ['house'], 'gemstone_play', { pattern: 'p' });
+  assert.equal(polled, 0);
+  assert.equal(res.results[0].ok, true);
+});
+
+test('a final dispatched reads "Sent": final, not an error, and visibly not the pending pill', async () => {
+  const d = pollingDeps({ state: 'dispatched', final: true, text: { words: 'Sent', detail: '' } }, 2);
+  const res = await core.command(d, CTRLS, ['house'], 'gemstone_tonight', {});
+  const r = res.results[0];
+  assert.equal(d.seen.length, 2, 'stops on final: true');
+  assert.deepEqual([r.ok, r.sent, r.unconfirmed, r.error], [false, true, false, undefined]);
+  assert.deepEqual(core.summarize(res.results), { level: 'sent', text: 'Sent to the lights.' });
+  assert.equal(core.resultPhase(res.results), 'sent');
+  const done = core.resultFor(res.results), waiting = core.resultPill('dispatched'), sending = core.resultPill('accepted');
+  assert.deepEqual(done, { pill: 'Sent', line: '', tone: 'sent' });
+  // Visibly different from both pending pills: other words, and not the spinner's tone.
+  for (const p of [waiting, sending]) {
+    assert.notEqual(done.pill, p.pill);
+    assert.notEqual(done.tone, p.tone);
+    assert.equal(p.tone, 'busy');
+  }
+  assert.ok(core.PILL_MS.sent > 0, 'a final pill clears itself; a pending one stays');
+  assert.equal(core.PILL_MS.busy, undefined);
+});
+
+test('a pending dispatched is never treated as the final "Sent"', async () => {
+  const d = deps({ house: { state: 'dispatched', final: false, command_id: 'c1' } });
+  const res = await core.command(d, CTRLS, ['house'], 'gemstone_tonight', {});  // no status: stays pending
+  assert.equal(res.results[0].sent, false);
+  assert.notEqual(core.resultPhase(res.results), 'sent');
+});
+
+test('mixed: one light confirmed and one only sent names both, amber/red never', () => {
+  const H = { name: 'House', ok: true, state: 'confirmed' }, T = { name: 'Hot Tub', ok: false, sent: true };
+  assert.deepEqual(core.resultFor([H, T]), { pill: 'Sent', line: 'Changed on House. Sent to Hot Tub.', tone: 'sent' });
+  assert.deepEqual(core.summarize([H, T]), { level: 'sent', text: 'Sent to the lights.' });
+  const bad = { name: 'Deck', ok: false };
+  assert.equal(core.resultPhase([H, T, bad]), 'notsent');
+});
+
+test('power and brightness still need the lights: observed is done, a bare final dispatched is only sent', async () => {
+  const seen = await core.command(pollingDeps({ state: 'observed', final: true }, 1), CTRLS, ['house'], 'power', true);
+  assert.equal(seen.results[0].ok, true);
+  const sent = await core.command(pollingDeps({ state: 'dispatched', final: true }, 1), CTRLS, ['house'], 'power', true);
+  assert.equal(sent.results[0].ok, false);
+});
+
+test('the page: "Sent" has its own outlined style, and plan.js never says saved on a final dispatched', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const css = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/gemstone.css'), 'utf8');
+  assert.match(css, /\.gs \.t-res\.sent b\{/);
+  assert.ok(!/\.t-res\.sent b:before\{[^}]*animation/.test(css), 'no spinner on the final pill');
+  const plan = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/plan.js'), 'utf8');
+  assert.match(plan, /toast\(r\.sent \? 'Sent to the lights\.' : r\.final \? DONE\[value\.op\]/);
+  const js = fs.readFileSync(path.join(__dirname, '../../gemstone/static/gemstone/gemstone.js'), 'utf8');
+  assert.match(js, /if \(sum\.level === 'sent'\) toast\(sum\.text, false\);/);
+});

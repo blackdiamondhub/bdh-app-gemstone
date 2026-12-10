@@ -1,3 +1,4 @@
+import inspect
 import json
 import logging
 
@@ -167,10 +168,20 @@ def plan(request):
 COMMAND_WAIT = 8.0
 
 
-def result(res):
+#: SDK 0.67 words a final ``dispatched`` as "Sent" with no waiting line and ``confirmed`` as "Confirmed by
+#: <app>"; 0.66 has neither argument (and never sees those results).
+_TEXT_067 = {"final", "app"} <= set(inspect.signature(ap.result_text).parameters)
+#: The admin's words when appliance control is paused (P1); guests get the SDK's guest-safe line.
+PAUSED_ADMIN = "Control is paused for maintenance."
+
+
+def result(res, admin=False):
     """A :class:`~bdh_sdk.appliances.CommandResult` and the words the page shows for it."""
+    extra = {"final": res.final, "app": "Gemstone"} if _TEXT_067 else {}
     text = ap.result_text(res.state, res.reason, done="Done", waiting="Waiting for the lights",
-                          unconfirmed="Check the lights").to_dict()
+                          unconfirmed="Check the lights", **extra).to_dict()
+    if res.reason == "paused" and admin:
+        text = dict(text, detail=PAUSED_ADMIN)
     part = reads.partial(res.command_id) if res.command_id else None
     if part:
         # A schedule edit that stopped partway: say which lights changed.
@@ -210,7 +221,7 @@ def command(request):
         return _error("The hub couldn't take that right now", 503)
     finally:
         reads.poke()
-    return JsonResponse(result(res))
+    return JsonResponse(result(res, admin=is_admin(request)))
 
 
 @require_GET
@@ -225,7 +236,7 @@ def command_status(request, command_id):
             return _error("Unknown request.", 404)
         log.info("Command status unavailable (%s)", exc.code)
         return _error("The hub couldn't say.", 503)
-    return JsonResponse(result(res))
+    return JsonResponse(result(res, admin=is_admin(request)))
 
 
 @require_GET

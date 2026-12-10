@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0b3
+
+- Built for SDK 0.67.0b1 and still runs on 0.66 (same floor, bdh-sdk>=0.66.0b3). On 0.67:
+  - every report carries sampled_at, the time Gemstone was asked for that state (it stays with
+    the cached copy), so a power or brightness change settles as observed from a fresh reading;
+  - a play, preview, undo, keep-on, lights-off-tonight, Tonight, Autopilot or schedule change that
+    Gemstone took without an error is Confirmed ("Confirmed by Gemstone"); power and brightness
+    still wait for the lights;
+  - the page stops waiting on confirmed, and a final dispatched reads "Sent" (an outlined pill
+    with a tick), never the pending "Sent · Waiting for the lights…" spinner;
+  - while appliance control is paused, admins read "Control is paused for maintenance."; guests read
+    the SDK's "Control is paused for now. Try again later.".
+- The command ticket carries the page's signed visitor id (SDK 0.67 p.ticket(request)); nothing
+  changes in the app.
+- CI runs against SDK v0.67.0b1 (sdk_ref).
+
 ## 0.3.0b2
 
 - The background worker survives any error in a poll (for example the hub restarting while the

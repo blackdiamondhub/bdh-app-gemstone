@@ -121,7 +121,8 @@
     showBusy(value.op);
     try {
       const r = await window.GemstoneCmd.anchor('gemstone_timer_edit', value);
-      toast(r.final ? DONE[value.op] : DOING[value.op]);
+      // Done only when Gemstone said so (confirmed); a final "dispatched" was sent, not confirmed.
+      toast(r.sent ? 'Sent to the lights.' : r.final ? DONE[value.op] : DOING[value.op]);
       clearTimeout(pollT);
       pollT = setTimeout(() => { if (!$('v-plan').hidden) load(); }, r.final ? 0 : 4000);
       return true;

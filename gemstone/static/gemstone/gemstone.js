@@ -76,6 +76,9 @@
     if (sum.level === 'fail') throw new Error(sum.text);
     if (sum.level === 'unconfirmed') throw Object.assign(new Error(sum.text), { unconfirmed: true });
     if (sum.level === 'partial') toast(sum.text, true);
+    // Sent, and Gemstone didn't say it applied: say so, not "done" (the caller's own words follow only on 'ok').
+    if (sum.level === 'sent') toast(sum.text, false);
+    res.level = sum.level;
     return res;
   }
   // Account-wide changes (Autopilot, schedules) go to one connected controller, as one
