@@ -307,8 +307,9 @@ class TonightPageTests(ConnectorCase):
 
     # -- r2 #2: a preview undo says the house is back only when every light came back ----------------
 
-    def _undo_with_tub(self, answer):
-        """Show a design on both lights, then leave: the House's undo comes back, the Hot Tub's gets ``answer``."""
+    def _undo_with_tub(self, answer, edit=False):
+        """Show a design on both lights, then leave: the House's undo comes back, the Hot Tub's gets ``answer``.
+        ``edit``: change a colour first, so the design is saved before leaving."""
         tub = self.keys["tub"]
 
         def rewrite(j):
@@ -323,6 +324,10 @@ class TonightPageTests(ConnectorCase):
         page.click("#c-show")
         page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
         page.wait_for_timeout(1500)
+        if edit:
+            page.evaluate("() => { const p = document.getElementById('c-picker'); p.value = '#ff0000';"
+                          " p.dispatchEvent(new Event('input')); }")
+            page.wait_for_timeout(2500)  # the live push (800 ms) and the save (1.5 s) both answered
         self.rewrite = rewrite
         page.evaluate("() => { location.hash = '#tonight'; }")
         self.wait(page, "() => { const t = document.getElementById('gs-toast');"
@@ -343,6 +348,22 @@ class TonightPageTests(ConnectorCase):
         self.assertNotIn("back to", text)
         self.assertTrue(text.endswith("Not confirmedThe lights may not have changed. Check them, then try again."),
                         text)
+        self.assertEqual(cls, "g-toast warn")
+
+    # -- UX r3: a saved design says so after the failure word, as "Your design is saved." ------------
+
+    def test_a_failed_undo_of_a_saved_design_says_your_design_is_saved_after_not_sent(self):
+        text, cls = self._undo_with_tub({"state": "refused", "reason": "busy", "final": True}, edit=True)
+        self.assertTrue(text.endswith("Not sentYour design is saved. Try again."), text)
+        self.assertNotIn("was saved", text)
+        self.assertEqual(cls, "g-toast err")
+
+    def test_an_unconfirmed_undo_of_a_saved_design_says_your_design_is_saved_after_not_confirmed(self):
+        text, cls = self._undo_with_tub({"state": "timed_out", "final": True,
+                                         "text": {"words": "Not confirmed", "detail": "Check the lights"}}, edit=True)
+        self.assertTrue(text.endswith("Not confirmedYour design is saved. The lights may not have changed."
+                                      " Check them, then try again."), text)
+        self.assertNotIn("was saved", text)
         self.assertEqual(cls, "g-toast warn")
 
     def test_an_undo_both_lights_came_back_says_the_house_is_back(self):

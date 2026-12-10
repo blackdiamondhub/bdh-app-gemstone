@@ -1662,11 +1662,14 @@
       } catch (e) { outcome = e && e.unconfirmed ? 'unconfirmed' : 'not_sent'; }
       finally { pending--; if (!pending) refreshSoon(2000); }
     } else renderView();
-    const saved = C.dirty || C.id ? 'Your design was saved. ' : '';
+    const isSaved = !!(C.dirty || C.id);
+    const saved = isSaved ? 'Your design was saved. ' : '';
+    // A failed restore: the failure word first, then "Your design is saved." when it is (UX).
+    const after = (line) => (isSaved ? 'Your design is saved. ' : '') + line;
     if (outcome === 'not_sent') {
-      toast([saved, { b: 'Not sent' }, { line: 'Try again.' }], true);
+      toast([{ b: 'Not sent' }, { line: after('Try again.') }], true);
     } else if (outcome === 'unconfirmed') {
-      toast([saved, { b: 'Not confirmed' }, { line: 'The lights may not have changed. Check them, then try again.' }], 'warn');
+      toast([{ b: 'Not confirmed' }, { line: after('The lights may not have changed. Check them, then try again.') }], 'warn');
     } else if (told && outcome === 'sent') {
       toast([saved, Core.SENT_TEXT],
         false, { label: 'Show it again', onTap: () => { if (view !== 'create') location.hash = '#create'; startTry(); } });

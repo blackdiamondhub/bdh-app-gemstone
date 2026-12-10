@@ -19,7 +19,8 @@
     nothing. Autopilot's "Autopilot on" and Create's "The house is back to …" are shown only when
     Gemstone confirmed it for every light; an undo where a light wasn't sent reads red "Not sent" /
     "Try again.", and one a light didn't confirm reads amber "Not confirmed" / "The lights may not
-    have changed. Check them, then try again." (never silent); after a final "Sent" the toast keeps saying "Sent";
+    have changed. Check them, then try again." (never silent); when the design was saved, the second line starts
+    "Your design is saved." (after the failure word); after a final "Sent" the toast keeps saying "Sent";
   - leaving Create (or idling out) before "Show on house" has answered waits for that answer, and
     for any live preview still on its way, before putting the house back, so the restore is never
     overtaken and never skipped. Nothing about the house is claimed until a restore's reply says so;
