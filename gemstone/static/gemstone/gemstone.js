@@ -269,12 +269,17 @@
     set(ctrl, runs) {
       const lay = (ctrl && ctrl.layout) || { photo: false, runs: [] };
       const key = ctrl ? ctrl.id + '|' + (lay.photo ? lay.v : 'drawing') : 'none';
-      const commit = () => {
+      const commit = (noPhoto) => {
         this.ctrl = ctrl;
-        this.photo = !!(ctrl && lay.photo);
-        this.aspect = aspectOf(lay);
-        this.runs = runs || lay.runs || [];
+        this.photo = !!(ctrl && lay.photo) && !noPhoto;
+        this.aspect = noPhoto ? 2 : aspectOf(lay);
+        // A photo that won't load: the drawing with its own run along the eave (layout.default_layout).
+        this.runs = noPhoto ? [{ points: [[0.12, 0.42], [0.88, 0.42]] }] : runs || lay.runs || [];
         this.size = '';
+      };
+      const drawing = () => {
+        this.blur.style.backgroundImage = '';
+        this.pic.innerHTML = '<svg viewBox="0 0 1000 500" preserveAspectRatio="none" style="width:100%;height:100%;display:block">' + HOUSE + '</svg>';
       };
       this.want = key;
       if (key === this.key) { this.loading = ''; commit(); return; }
@@ -287,24 +292,25 @@
         img.src = photoUrl(ctrl);
         img.alt = '';
         img.style.cssText = 'width:100%;height:100%;display:block';
-        const swap = () => {
+        const swap = (failed) => {
           if (this.want !== key) return;
           this.loading = '';
           this.key = key;
           this.pic.textContent = '';
+          // A photo that won't load (not on this hub, gone): the built-in drawing, never a broken image.
+          if (failed === true) { drawing(); commit(true); this.fit(); this.drawn = ''; return; }
           this.pic.appendChild(img);
           this.blur.style.backgroundImage = 'url("' + photoUrl(ctrl) + '")';
           commit();
           this.fit();
           this.drawn = '';
         };
-        (img.decode ? img.decode() : Promise.resolve()).then(swap, swap);
+        (img.decode ? img.decode() : Promise.resolve()).then(() => swap(false), () => swap(true));
         return;
       }
       this.key = key;
       this.loading = '';
-      this.blur.style.backgroundImage = '';
-      this.pic.innerHTML = '<svg viewBox="0 0 1000 500" preserveAspectRatio="none" style="width:100%;height:100%;display:block">' + HOUSE + '</svg>';
+      drawing();
       commit();
     }
     fit() {
@@ -806,6 +812,7 @@
 
   function renderShell() {
     root.querySelectorAll('.ri').forEach((a) => a.classList.toggle('on', a.dataset.view === view));
+    root.classList.toggle('in-create', view === 'create');  // the toast sits above "Show on house"
     VIEWS.forEach((v) => { const sec = $('v-' + v); if (sec) sec.hidden = v !== view; });
     renderMsg();
   }
@@ -1749,7 +1756,8 @@
           t.before.forEach(([c, st]) => { c.state = st; });
           renderView();
         }
-        toast('Couldn\u2019t reach the lights', true, { label: 'Try again', onTap: startTry });
+        const ft = Core.tryFailToast(e);
+        toast(ft.parts, ft.err, ft.retry ? { label: 'Try again', onTap: startTry } : undefined);
       }
     } finally {
       pending--;

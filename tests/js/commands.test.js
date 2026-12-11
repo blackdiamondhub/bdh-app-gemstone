@@ -491,8 +491,13 @@ test('applyHeld: a confirmed change stays on the hero until a reading taken afte
   assert.deepEqual([older[0].state.on, older[0].state.pattern], [true, pat]);
   assert.deepEqual([older[1].state.on], [false], 'only the confirmed light');
   assert.ok(held.house);
-  // A reading after it (read_at 110) says what the lights do now, and the hold is gone.
-  const newer = [{ id: 'house', state: { on: false, pattern: null, read_at: 110 } }];
+  // A reading after it that still disagrees (read_at 110) may be the cloud catching up: the hold stays.
+  const lagging = [{ id: 'house', state: { on: false, pattern: null, read_at: 110 } }];
+  core.applyHeld(lagging, held);
+  assert.equal(lagging[0].state.on, true);
+  assert.ok(held.house);
+  // One HELD_LAG after it that still disagrees says what the lights do now, and the hold is gone.
+  const newer = [{ id: 'house', state: { on: false, pattern: null, read_at: 100 + core.HELD_LAG + 10 } }];
   core.applyHeld(newer, held);
   assert.equal(newer[0].state.on, false);
   assert.equal(held.house, undefined);

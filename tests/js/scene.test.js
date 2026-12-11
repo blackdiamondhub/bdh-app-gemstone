@@ -39,10 +39,10 @@ function h(tag) {
   return tag === 'canvas' ? fakeCanvas() : { style: {}, hidden: false, textContent: '', innerHTML: '', appendChild() {} };
 }
 
-function makeScene(opts) {
+function makeScene(opts, make) {
   const factory = new Function('h', 'clamp', 'rnd', 'colAt', 'DOT_GAP', 'window', 'rgba', 'HOUSE', 'aspectOf', 'photoUrl', 'dimOf',
     classSource('Scene') + '\nreturn Scene;');
-  const Scene = factory(h, (v, lo, hi) => Math.max(lo, Math.min(hi, v)), core.rnd, core.colAt, 1 / 30,
+  const Scene = factory(make || h, (v, lo, hi) => Math.max(lo, Math.min(hi, v)), core.rnd, core.colAt, 1 / 30,
     { GemstoneCore: core, devicePixelRatio: 1 }, () => 'rgba(0,0,0,1)', '',
     (lay) => (lay && lay.photo && lay.aspect > 0 ? lay.aspect : 2), () => '', core.dimOf);
   const el = { clientWidth: 400, clientHeight: 120, offsetParent: {}, prepend() {} };
@@ -72,4 +72,27 @@ for (const [label, opts] of [['big', {}], ['slim', { crop: true, small: true }],
       assert.ok(sc.fx.painted, 'lights blank after a resize');
     });
   }
+}
+
+// Live MI 12-11: a light whose photo is on another hub (404 here) showed a broken image, which
+// clipped the title on a phone. A photo that won't load gets the built-in drawing instead.
+for (const [label, decode, photo] of [['loads', () => Promise.resolve(), true], ['404s', () => Promise.reject(new Error('404')), false]]) {
+  test(`hero picture when the photo ${label}`, async () => {
+    const added = [];
+    const make = (tag) => {
+      if (tag === 'img') return { style: {}, decode, tag };
+      const e = h(tag);
+      e.appendChild = (x) => added.push(x);
+      return e;
+    };
+    const { sc } = makeScene({}, make);
+    sc.set({ id: 'c9', layout: { photo: true, v: 1, aspect: 1.5, runs: [{ points: [[0.1, 0.5], [0.9, 0.5]] }] } });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(sc.photo, photo);
+    assert.equal(added.some((x) => x.tag === 'img'), photo, 'the img is shown only when it loaded');
+    assert.equal(sc.pic.innerHTML.startsWith('<svg'), !photo, 'the drawing when it did not');
+    assert.equal(sc.aspect, photo ? 1.5 : 2);
+    assert.deepEqual(sc.runs[0].points, photo ? [[0.1, 0.5], [0.9, 0.5]] : [[0.12, 0.42], [0.88, 0.42]], 'lights on the eave');
+    assert.equal(sc.key, 'c9|1');  // settled: not loaded again on every render
+  });
 }

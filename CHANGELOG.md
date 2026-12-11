@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0b4
+
+Fixes from the live test at Mercer Island (Dec 11).
+
+- Power and brightness now end "observed". Gemstone's cloud reports a change several seconds after
+  it takes it. The poll a write triggered read the old state, and the next poll came after the hub
+  had stopped looking, so both power changes timed out although the light changed. After a power or
+  brightness change is sent, the connector now reads that light every 2 s, without the cache, and
+  reports it until a reading shows the change or the hub's observe window ends. The page also stops
+  waiting as soon as the change is seen.
+- "Show on house": a try whose outcome is unknown is amber "Not confirmed" / "The lights may not have
+  changed. Check them, then try again." with no "Try again" button. "Couldn't reach the lights" is now
+  only for one that was never sent. On Create the toast sits above "Show on house" instead of over it.
+  A write that fails after it may have gone out now logs the vendor's HTTP status, never its text.
+- "Now playing" keeps a pattern Gemstone confirmed until a reading agrees with it, or until a reading
+  30 s after the confirmation still disagrees (someone changed it since). A late reading of the old
+  pattern no longer puts it back.
+- One play counts once in Recently played. For 60 s after the hub plays on a light, its readings
+  aren't counted as plays from elsewhere, so the old pattern and the new one aren't counted again
+  while the cloud catches up.
+- A light's photo that won't load (for example, one saved on another hub) shows the built-in drawing
+  instead of a broken image.
 ## 0.3.0b3
 
 - Built for SDK 0.67.0b1 and still runs on 0.66 (same floor, `bdh-sdk>=0.66.0b3`). On 0.67:

@@ -23,6 +23,7 @@ from bdh_sdk.rpc import BrokerError
 from bdh_sdk.storage import app_state
 from bdh_sdk.testing import ExecuteHarness, FakeAppliances, VendorDouble
 from django.test import TestCase
+from pygemstone.models import DeviceState
 
 from gemstone.connector import (
     apply,
@@ -542,6 +543,57 @@ class Sdk067Tests(ConnectorCase):
         worker.sync_once()
         got = self.hub.status(cid)
         self.assertEqual((got.state, got.value_observed), ("observed", False))
+
+    @skipUnless(hasattr(FakeAppliances, "_readings"), "the SDK fake settles from plain readings from 0.67.0b2")
+    def test_power_settles_observed_while_the_cloud_lags_behind_the_write(self):
+        """Live MI 12-11: on and off both timed out though the light changed. Gemstone's cloud shows a
+        change seconds late, so the poll the write pokes read the old state and the next poll (TICK)
+        came after the hub stopped looking. The connector follows a sent power or brightness change:
+        uncached reads, reported, until one shows it (here, the third read after the write)."""
+        for control, value, cid, sensor in (("power", False, "house", "on"), ("power", True, "tub", "on"),
+                                            ("brightness_pct", 40, "house", "brightness_pct")):
+            with self.subTest(control=control, value=value):
+                key = self.keys[cid]
+                if control == "brightness_pct":
+                    self.fake.states["house"].update(onState=True)
+                stale = json.loads(json.dumps(self.fake.states[cid]))
+                cloud.forget()
+                self.assertEqual(self.send(key, control, value), ("dispatched", None))
+                command = list(self.hub.commands)[-1]
+                self.assertEqual(worker.following()[cid][2], {sensor: value})
+                real, lag = self.fake.device_state, {"n": 2}
+
+                async def lagging(c, real=real, lag=lag, stale=stale, cid=cid):
+                    if c == cid and lag["n"] > 0:
+                        lag["n"] -= 1
+                        return DeviceState.from_api(json.loads(json.dumps(stale)))
+                    return await real(c)
+
+                with patch.object(self.fake, "device_state", lagging):
+                    cloud.forget()
+                    worker.sync_once()  # the poll the write poked: still the old state
+                    self.assertEqual(self.hub.status(command).state, "dispatched")
+                    worker.follow_once()  # still old
+                    self.assertEqual(self.hub.status(command).state, "dispatched")
+                    worker.follow_once()  # caught up
+                got = self.hub.status(command)
+                self.assertEqual((got.state, got.value_observed), ("observed", value))
+                self.assertNotIn(cid, worker.following())  # seen: no more follow-up reads
+
+    def test_a_change_is_followed_only_until_the_hub_stops_looking(self):
+        h = self.keys["house"]
+        self.send(h, "power", False)
+        until = worker.following()["house"][1]
+        self.fake.states["house"]["onState"] = True  # never shows it
+        worker.follow_once(now=until - 1)
+        self.assertIn("house", worker.following())
+        worker.follow_once(now=until + 1)
+        self.assertNotIn("house", worker.following())
+
+    def test_a_change_that_sent_nothing_or_is_confirmed_is_not_followed(self):
+        self.send(self.keys["tub"], "brightness_pct", 50)  # off: nothing written
+        self.send(self.keys["house"], "gemstone_play", {"pattern": "p-ours"})  # Gemstone's ack is its result
+        self.assertEqual(worker.following(), {})
 
     @skipUnless(hasattr(FakeAppliances, "_readings"), "the SDK fake settles from plain readings from 0.67.0b2")
     def test_a_reading_still_showing_the_old_power_settles_nothing(self):
@@ -2001,3 +2053,56 @@ class WorkerSurvivesEveryPollFailureTests(TestCase):
         text = "\n".join(logs.output)
         self.assertIn("BrokerError", text)
         self.assertNotIn("RemoteDisconnected", text)
+
+
+class FollowLoopTests(TestCase):
+    """The worker reads a followed change's lights every FOLLOW_EVERY s between its TICK polls."""
+
+    def setUp(self):
+        worker.reset()
+        self.addCleanup(worker.reset)
+        self.addCleanup(worker._wake.clear)
+
+    def test_followed_lights_are_read_between_polls(self):
+        ticks, follows, stop = [], [], threading.Event()
+
+        def follow_once(now=None):
+            follows.append(1)
+            if len(follows) >= 3:
+                stop.set()
+                worker._wake.set()
+
+        with patch.object(worker, "TICK", 3600), patch.object(worker, "FOLLOW_EVERY", 0.01), \
+                patch.object(worker, "tick", lambda now=None: ticks.append(1)), \
+                patch.object(worker, "follow_once", follow_once):
+            worker.follow("house", "gem-house", 9e9, {"on": False})
+            t = threading.Thread(target=worker._run, args=(stop,), daemon=True)
+            t.start()
+            t.join(5)
+        self.assertFalse(t.is_alive(), "the worker loop never read the followed lights")
+        self.assertEqual((len(ticks), len(follows)), (1, 3))  # one poll (the poke), then follow-ups only
+
+class UnknownOutcomeLogTests(TestCase):
+    """Live MI 12-11: a preview ended "outcome unknown (CloudError)" with nothing to say why. The log now
+    names the vendor's HTTP status (a number), never its text."""
+
+    def _err(self, status):
+        class GemstoneApiError(Exception):
+            pass
+        cause = GemstoneApiError("upstream body: account a@example.com")
+        cause.status = status
+        try:
+            raise cloud.CloudError("upstream body: account a@example.com") from cause
+        except cloud.CloudError as exc:
+            return exc
+
+    def test_the_status_is_logged_and_the_text_never(self):
+        cmd = type("Cmd", (), {"control": "gemstone_preview", "attempt_id": "a-1"})()
+        for status, want in ((502, "CloudError from GemstoneApiError HTTP 502"),
+                             ("502 Bad", "CloudError from GemstoneApiError)")):
+            with self.subTest(status=status), self.assertLogs("gemstone", level="WARNING") as logs:
+                self.assertIsNone(write._unknown(cmd, self._err(status)))
+                text = "\n".join(logs.output)
+                self.assertIn(want, text)
+                self.assertNotIn("upstream", text)
+                self.assertNotIn("Bad", text)

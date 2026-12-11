@@ -241,7 +241,14 @@ def _unknown(cmd, exc):
     report the attempt uncertain, and the hub settles it from the readings
     (observed, or "not confirmed" when they don't show it).
     """
-    log.warning("Gemstone %s %s: outcome unknown (%s)", cmd.control, cmd.attempt_id, type(exc).__name__)
+    cause = exc.__cause__ or exc.__context__
+    why = type(exc).__name__
+    if cause is not None and cause is not exc:
+        why += f" from {type(cause).__name__}"
+        status = getattr(cause, "status", None)
+        if isinstance(status, int):
+            why += f" HTTP {status}"  # the vendor's status, never its text
+    log.warning("Gemstone %s %s: outcome unknown (%s)", cmd.control, cmd.attempt_id, why)
     return None
 
 
@@ -317,6 +324,14 @@ def execute(appliance, cmd):
         core.actor.reset(token)
         from . import worker
         worker.poke()
+        p = locals().get("permit")
+        if p is not None and p.passed and cmd.control in worker.FOLLOWS:
+            # Sent (or maybe sent): read the lights until they show it or the hub stops looking.
+            try:
+                worker.follow(cid, cmd.key, cmd.observe_by or cmd.send_by + 25,
+                              {worker.FOLLOWS[cmd.control]: cmd.value})
+            except Exception:  # noqa: BLE001 - the result stands; following is only for a faster reading
+                log.warning("Couldn't follow %s %s", cmd.control, cmd.attempt_id)
     if permit.confirmed and cmd.control in CONFIRMS and _CONFIRMED is not None:
         # Gemstone acknowledged every vendor write for it (send.has_tx / send.landed). These controls have
         # no sensor to check them against (observe=None), so this is the result. A reply without the

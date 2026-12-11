@@ -24,6 +24,7 @@ import inspect
 import logging
 import os
 import threading
+import time
 
 from bdh_sdk import appliances as ap
 from bdh_sdk.storage import app_state
@@ -55,6 +56,8 @@ _said: dict = {}
 def reset():
     """Forget what this process told the hub (tests; a new account)."""
     _said.clear()
+    with _follow_lock:
+        _follows.clear()
 
 
 def _forget_unconnected(keys):
@@ -236,13 +239,87 @@ def poke():
     _wake.set()
 
 
+# -- following a sent change ----------------------------------------------------------------------
+# Gemstone's cloud reports a change several seconds after it took it, so the poll a write pokes
+# (well under a second later) still reads the old state, and the next one (TICK) comes after the
+# hub's observe window has closed: power and brightness never settled. A change waiting for a
+# reading is followed: its controller is read again every FOLLOW_EVERY seconds, uncached, and
+# reported, until a reading shows the value it was sent or its window (``observe_by``) ends.
+
+FOLLOW_EVERY = 2.0
+#: The sensor that shows each followed control.
+FOLLOWS = {"power": "on", "brightness_pct": "brightness_pct"}
+_follows: dict = {}  # cid -> (key, until, want)
+_follow_lock = threading.Lock()
+
+
+def follow(cid, key, until, want=None):
+    """Read controller ``cid`` (hub ``key``) every FOLLOW_EVERY s until ``until`` (epoch s), or until
+    a reading has every ``want`` sensor value."""
+    with _follow_lock:
+        _follows[cid] = (key, until, dict(want or {}))
+    _wake.set()
+
+
+def following():
+    with _follow_lock:
+        return dict(_follows)
+
+
+def _drop(cid, entry):
+    with _follow_lock:
+        if _follows.get(cid) is entry:
+            del _follows[cid]
+
+
+def follow_once(now=None):
+    """One read and report of each followed controller, in one operation."""
+    now = time.time() if now is None else now
+    items = list(following().items())
+    if not items:
+        return
+    with cloud.operation() as op:
+        if not all(op.creds):
+            return
+        for cid, entry in items:
+            key, until, want = entry
+            if now > until:
+                _drop(cid, entry)
+                continue
+            cloud.forget(f"state:{cid}")
+            try:
+                vals, read_at = values_at(cid)
+            except cloud.CloudError as exc:
+                log.info("Gemstone state for %s unavailable (%s)", key, type(exc).__name__)
+                continue
+            if not op.still_current():
+                return
+            _report(key, vals, read_at)
+            if want and all(vals.get(k) == v for k, v in want.items()):
+                _drop(cid, entry)
+
+
 def _run(stop):
     # Let the server finish starting before the first cloud call.
     _wake.wait(20)
+    due = 0.0
+    poked = True
     while not stop.is_set():
-        _wake.clear()
-        _guarded_tick()
-        _wake.wait(TICK)
+        if poked or time.monotonic() >= due:
+            _wake.clear()
+            _guarded_tick()
+            due = time.monotonic() + TICK
+        elif following():
+            _guarded_follow()
+        left = max(0.0, due - time.monotonic())
+        poked = _wake.wait(min(left, FOLLOW_EVERY) if following() else left)
+
+
+def _guarded_follow():
+    try:
+        follow_once()
+    except Exception as exc:  # noqa: BLE001 - keep polling; never log upstream text
+        log.error("Gemstone follow-up read failed (%s)", type(exc).__name__)
 
 
 def _guarded_tick():

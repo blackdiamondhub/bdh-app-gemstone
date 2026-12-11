@@ -258,13 +258,97 @@ class TonightPageTests(ConnectorCase):
         self.assertEqual(page.inner_text("#t-name"), hero)
         self.rewrite_state = None
 
-        # Someone turns the lights off at the controller: the next reading (taken after the confirmation)
-        # says so.
+        # Someone turns the lights off at the controller: a reading that still disagrees HELD_LAG (30 s)
+        # after the confirmation says so (an earlier one may be the cloud catching up).
         self.fake.states["house"]["onState"] = False
         self.fake.states["tub"]["onState"] = False
+
+        def later(j):
+            for c in j.get("controllers") or []:
+                st = c.get("state") or {}
+                if st.get("read_at"):
+                    st["read_at"] += 31
+        self.rewrite_state = later
         cloud.forget()
         page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
         page.wait_for_function("document.getElementById('t-name').textContent === 'Lights off'", timeout=30000)
+
+    def test_a_confirmed_play_stays_in_the_hero_while_the_cloud_still_shows_the_old_pattern(self):
+        """Live MI 12-11: "Now playing" went back to the old pattern 2 s after a confirmed play: the next
+        reading was newer than the confirmation but Gemstone's cloud hadn't caught up yet."""
+        page = self.open()
+        old = json.loads(json.dumps(self.fake.states["house"]))
+        self.play_first(page)
+        self.final_pill(page)
+        hero = page.inner_text("#t-name")
+        self.assertNotEqual(hero, old["pattern"]["name"])
+        self.fake.states["house"] = old  # newer reads, the old pattern
+        cloud.forget()
+        gets = self.state_gets
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        self.pump_until(page, lambda: self.state_gets > gets)
+        page.wait_for_timeout(500)
+        self.assertEqual(page.inner_text("#t-name"), hero)
+        self.shot(page, "now-playing-held")
+
+    # -- live MI 12-11: a photo that won't load, and a "Show on house" whose outcome is unknown ----------
+
+    def shot(self, page, name):
+        out = os.environ.get("GEMSTONE_SHOTS")
+        if out:
+            os.makedirs(out, exist_ok=True)
+            vp = page.viewport_size
+            page.screenshot(path=os.path.join(out, f"{name}-{vp['width']}.png"))
+
+    def test_a_photo_that_does_not_load_shows_the_drawing_and_the_title_whole(self):
+        """The light's photo is on another hub (404 here): the drawing, never a broken image."""
+        from bdh_sdk.storage import app_state
+        for cid in ("house", "tub"):
+            app_state("gemstone").set(f"layout:{cid}", {"photo": True, "v": 7, "aspect": 1.5,
+                                                         "runs": [{"name": "A", "points": [[0.1, 0.5], [0.9, 0.5]]}]})
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                page = self.open(w, h)
+                self.assertEqual(page.evaluate("() => JSON.parse(document.getElementById('gs-initial').textContent)"
+                                               ".controllers[0].layout.photo"), True)
+                page.wait_for_function("() => { const p = document.querySelector('#t-hero .pic');"
+                                       " return p && (p.querySelector('svg') || p.querySelector('img')); }", timeout=20000)
+                page.wait_for_timeout(500)
+                self.assertEqual(page.evaluate("() => document.querySelectorAll('#t-hero img').length"), 0)
+                self.assertGreaterEqual(page.evaluate("() => document.querySelectorAll('#t-hero .pic svg').length"), 1)
+                # The title is all there: not cut by the picture box.
+                self.assertTrue(page.evaluate("() => { const t = document.getElementById('t-name');"
+                                              " return t.scrollWidth <= t.clientWidth + 1 && t.getBoundingClientRect().width > 0; }"))
+                self.shot(page, "photo-404")
+
+    def test_a_show_on_house_whose_outcome_is_unknown_is_amber_and_clear_of_the_button(self):
+        """Live MI 12-11: the start's outcome was unknown (CloudError after the permit) and the page said
+        "Couldn't reach the lights · Try again" (the not-sent words) in a toast over "Show on house"."""
+        def unknown(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            if rec.get("control") == "gemstone_preview":
+                return dict(j, state="timed_out", reason=None, final=True)
+            return j
+        self.rewrite = unknown
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                page = self.open(w, h)
+                page.evaluate("() => { location.hash = '#create'; }")
+                page.wait_for_selector("#c-show", state="visible")
+                page.click("#c-show")
+                self.wait(page, "() => /Not confirmed/.test(document.getElementById('gs-toast-text').textContent)")
+                t = page.evaluate("() => { const t = document.getElementById('gs-toast');"
+                                  " return { cls: t.className, text: t.textContent,"
+                                  " act: document.getElementById('gs-toast-act').hidden }; }")
+                self.assertIn("warn", t["cls"])
+                self.assertNotIn("reach", t["text"])
+                self.assertTrue(t["act"], "no Try again: it may have gone out")
+                overlap = page.evaluate("() => { const a = document.getElementById('gs-toast').getBoundingClientRect(),"
+                                        " b = document.getElementById('c-show').getBoundingClientRect();"
+                                        " return !(a.bottom <= b.top || a.top >= b.bottom || a.right <= b.left"
+                                        " || a.left >= b.right); }")
+                self.assertFalse(overlap, "the toast covers Show on house")
+                self.shot(page, "preview-unknown")
 
     def test_an_older_hubs_final_sent_is_neutral_and_never_moves_the_hero(self):
         self.rewrite = self.sent_final
