@@ -16,7 +16,7 @@ import os
 import shutil
 import tempfile
 import uuid
-from unittest import mock, skipUnless
+from unittest import mock
 
 from django.test import TransactionTestCase, tag
 
@@ -32,14 +32,19 @@ VERSION = "0.3.0b6"
 PAGE_CORRELATION = "gs1vw4aguydx3g1pmekat"  # the page's own id for the try, as MI's net.json shows it
 
 
-@skipUnless(HUB, "hub mode only: needs the hub's appliances app")
 @tag("selenium")  # app CI's job that runs the hub on Postgres (its row locks); not a browser test
 class UndoThroughTheRealHubTests(Fresh, TransactionTestCase):
     def setUp(self):
         from django.db import connection
 
-        if connection.vendor != "postgresql":
-            self.skipTest("the hub's command pipeline locks rows: Postgres only")
+        # The real-hub job (the hub on Postgres: app CI's selenium job sets BDH_REQUIRE_DB_VENDOR) must run
+        # these: a hub without its seam helper fails here, never skips. Standalone runs (app mode, or the
+        # hub on SQLite, which can't take the pipeline's row locks) skip.
+        real_hub = connection.vendor == "postgresql" or os.environ.get("BDH_REQUIRE_DB_VENDOR") == "postgresql"
+        if not real_hub:
+            self.skipTest("the hub's command pipeline locks rows: the real-hub (Postgres) job runs this")
+        if not HUB:
+            self.fail("the real-hub job has no appliances.tests.h2_seam: this test can't run, and must")
         super().setUp()
         from bdh_sdk import appliances as ap
         from bdh_sdk.runtime import commands, endpoints

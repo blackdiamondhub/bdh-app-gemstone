@@ -34,6 +34,9 @@ PILL = "() => { const e = document.getElementById('t-res'); return e.hidden ? nu
        "{ tone: e.className, pill: e.querySelector('b').textContent, line: e.querySelector('span').textContent }; }"
 TOAST = "() => { const t = document.getElementById('gs-toast'); return t.hidden ? null : " \
         "document.getElementById('gs-toast-text').textContent; }"
+# A pinned evening (Mercer Island time), inside Autopilot's hours, for state shots that show the schedule card.
+EVENING = __import__("datetime").datetime(2026, 12, 10, 19, 30,
+                                          tzinfo=__import__("zoneinfo").ZoneInfo("America/Los_Angeles"))
 
 
 @tag("browser")
@@ -605,16 +608,75 @@ class TonightPageTests(ConnectorCase):
         self.assertIn("The house is back to", text)
         self.assertEqual(cls, "g-toast")
 
+    def test_back_sent_on_one_light_and_refused_on_the_other_puts_back_only_the_sent_one(self):
+        """Reviewer r1 (b6): a mixed Back, House "Sent" (the hub's final dispatched) and Hot Tub refused
+        (the connector kept no undo for it). Only the Hot Tub goes back to the try; the House keeps its undo
+        result. Checked when the answer renders (before the next reading) and after a reading."""
+        from gemstone.connector import write
+        house = self.keys["house"]
+
+        def rewrite(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            if rec.get("key") == house and rec.get("control") == "gemstone_undo":
+                return self.sent_final(j)
+            return j
+
+        page = self.open()
+        page.evaluate("() => { location.hash = '#create'; }")
+        page.wait_for_selector("#c-show", state="visible")
+        before = self.fake.states["house"]["pattern"]["name"]
+        page.click("#c-show")
+        page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
+        page.wait_for_timeout(1500)
+        tried = self.fake.states["tub"]["pattern"]["name"]
+        self.assertNotEqual(tried, before)
+        for k in [k for k in write._undo if k[0] == "tub"]:
+            del write._undo[k]
+        self.rewrite = rewrite
+        page.evaluate("() => { document.getElementById('gs-toast').hidden = true; }")
+        page.click("#c-revert")
+        self.pump_until(page, lambda: self.posts.count("gemstone_undo") == 2)
+        self.wait(page, "() => !document.getElementById('gs-toast').hidden")
+        page.evaluate("() => { location.hash = '#tonight'; }")
+        page.wait_for_selector("#t-sub", state="visible")
+
+        def sub():
+            return page.inner_text("#t-sub")
+        self.assertIn(before + " on House", sub())
+        self.assertIn(tried + " on Hot Tub", sub())
+        self._rerender(page)
+        self.assertIn(before + " on House", sub())
+        self.assertIn(tried + " on Hot Tub", sub())
+
+    # -- UX (b6): the schedule card said "Off for the night" under LIVE lights that were on ---------------
+
+    def test_after_the_off_time_the_schedule_card_never_says_off_while_a_light_is_on(self):
+        """After Autopilot's off time (9 PM here) with a light on (turned on by hand, or an off that didn't
+        take), the card says the lights are on; with every light off it still says "Off for the night"."""
+        late = EVENING.replace(hour=22, minute=0)
+        page = self.open(at=late)
+        page.wait_for_selector("#t-sched-b", state="visible")
+        self.assertIn("9", page.inner_text("#t-sched"))  # the off time is 9 PM: the card is past it
+        self.assertEqual(page.inner_text("#t-sched-b"), "On now \u00b7 Autopilot is done for tonight")
+        for cid in ("house", "tub"):
+            self.fake.states[cid]["onState"] = False
+        cloud.forget()
+        with cloud.operation():
+            worker.sync_once()  # the connector reads the lights off
+        page = self.open(at=late)
+        page.wait_for_selector("#t-sched-b", state="visible")
+        self.assertEqual(page.inner_text("#t-sched-b"), "Off for the night")
+
     # -- live MI 12-11 (0.3.0b5): Back after "Show on house" was refused invalid_value ---------------------
 
-    def _show_then_back(self, w, h, refuse):
+    def _show_then_back(self, w, h, refuse, at=None):
         """Create, Show on house on the House, then ↺ Back. ``refuse``: the connector has nothing to undo by
         then (its undo store is empty, as after a restart), so it refuses the undo ``invalid_value``: the
         hub's answer the page gets is ``{"state": "refused", "reason": "invalid_value", "final": true,
         "text": {"icon": "info", "words": "Not changed: that value isn't allowed", "tone": "neutral"}}``,
         the one MI answered 0.3.0b5's undo with. Returns (page, name before, name of the try)."""
         from gemstone.connector import write
-        page = self.open(w, h)
+        page = self.open(w, h, at=at)
         page.evaluate("() => { location.hash = '#create'; }")
         page.wait_for_selector("#c-show", state="visible")
         before = page.inner_text("#c-house-name")
@@ -655,15 +717,15 @@ class TonightPageTests(ConnectorCase):
                 self.fake.states.clear()
                 self.fake.states.update(json.loads(json.dumps(start)))  # each width starts from Warm white
                 cloud.forget()
-                page, before, tried = self._show_then_back(w, h, refuse=True)
+                page, before, tried = self._show_then_back(w, h, refuse=True, at=EVENING)
                 self.assertEqual(self.fake.states["house"]["pattern"]["name"], tried)  # nothing was undone
                 self.wait(page, "() => !document.getElementById('gs-toast').hidden")
                 t = page.evaluate("() => { const t = document.getElementById('gs-toast');"
                                   " return { cls: t.className, text: document.getElementById('gs-toast-text').textContent,"
                                   " act: document.getElementById('gs-toast-act').hidden }; }")
                 self.assertEqual(t["cls"], "g-toast sent", t)
-                self.assertTrue(t["text"].startswith("Not changed"), t)
-                self.assertIn("Your design is still on the lights.", t["text"])
+                # UX: its own head, grey for everyone; the hub's words ("Not changed: …") go to the log only.
+                self.assertEqual(t["text"], "Lights not put backYour design is still on the lights.", t)
                 self.assertNotIn("Try again", t["text"])
                 self.assertNotIn("Not sent", t["text"])
                 self.assertTrue(t["act"], "no Try again button: trying again can't help")
@@ -691,7 +753,7 @@ class TonightPageTests(ConnectorCase):
                 self.fake.states.clear()
                 self.fake.states.update(json.loads(json.dumps(start)))
                 cloud.forget()
-                page, before, tried = self._show_then_back(w, h, refuse=False)
+                page, before, tried = self._show_then_back(w, h, refuse=False, at=EVENING)
                 self.assertEqual(self.fake.states["house"]["pattern"]["name"], start["house"]["pattern"]["name"])
                 text = page.evaluate(TOAST) or ""
                 self.assertNotIn("Not", text)

@@ -1019,10 +1019,13 @@
     const off = offAt(sc);
     schedLabel(onLabel(sc) + ' → ' + (off ? fmtTime(off) : '—'));
     const now = new Date(), on = sc.on_at ? atToday(sc.on_at) : null;
+    // The card never says the lights are off (or still to come on) while one is on: someone turned them on
+    // outside Autopilot's hours, or its off didn't take.
+    const lit = ctrls().some((c) => c.connected && c.state && c.state.on);
     let sub;
     if (!sc.autopilot) sub = 'Autopilot is off';
-    else if (off && now >= off) sub = 'Off for the night';
-    else if (on && now < on && hhmm(now) >= NIGHT_ENDS) sub = 'Comes on at ' + fmtTime(on);
+    else if (off && now >= off) sub = lit ? 'On now \u00b7 Autopilot is done for tonight' : 'Off for the night';
+    else if (on && now < on && hhmm(now) >= NIGHT_ENDS) sub = lit ? 'On now \u00b7 Autopilot starts at ' + fmtTime(on) : 'Comes on at ' + fmtTime(on);
     else if (off) sub = 'On · off in ' + leftTxt(off - now);
     else sub = 'On';
     $('t-sched-b').textContent = sub;
@@ -1849,13 +1852,14 @@
         outcome = e && e.unconfirmed ? 'unconfirmed' : refusal ? 'refused' : 'not_sent';
       }
       finally { pending--; if (!pending) refreshSoon(2000); }
-      // An undo that didn't go (refused, or not sent) changed nothing: "On house" and Now playing go back
-      // to what the lights still show (the try), never the state before it, on every light it didn't
-      // undo. No older confirmed change held for those lights speaks for them now either.
-      if (undone && (outcome === 'refused' || outcome === 'not_sent')) {
-        const done = new Set(rows.filter((x) => x.ok).map((x) => String(x.id)));
+      // An undo that didn't go (refused, or not sent) changed nothing on that light: "On house" and Now
+      // playing go back to what it still shows (the try), never the state before it, and no older
+      // confirmed change held for it speaks for it now. Per light: one whose undo was Sent or Confirmed
+      // keeps that result; a superseded one is the newer command's to decide (Core.notUndone).
+      const notUndone = undone ? new Set(Core.notUndone(rows)) : new Set();
+      if (notUndone.size) {
         shown.forEach(([c, st]) => {
-          if (done.has(String(c.id))) return;
+          if (!notUndone.has(String(c.id))) return;
           c.state = st;
           delete HELD[String(c.id)];
         });
@@ -1867,8 +1871,10 @@
     // A failed restore: the failure word first, then "Your design is saved." when it is (UX).
     const after = (line) => (isSaved ? 'Your design is saved. ' : '') + line;
     if (outcome === 'refused') {
-      // The hub's refusal, as a refusal: neutral, its own words, no "Try again" (trying again can't help).
-      toast([{ b: refusal.words }, { line: after(refusal.detail || 'Your design is still on the lights.') }], 'sent');
+      // Refused: grey ⓘ, for everyone, and no "Try again" (trying again can't help). The hub's own
+      // refusal words are for the log, not the toast (UX).
+      if (window.console) console.info('Gemstone: Back refused:', refusal.words, refusal.detail || '');
+      toast([{ b: 'Lights not put back' }, { line: after('Your design is still on the lights.') }], 'sent');
     } else if (outcome === 'not_sent') {
       toast([{ b: 'Not sent' }, { line: after('Try again.') }], true);
     } else if (outcome === 'unconfirmed') {

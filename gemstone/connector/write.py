@@ -148,6 +148,7 @@ def _run(cid, cmd, admin):
     if control == "gemstone_undo":
         token = _take_undo(cid, _obj(value).get("of"))
         if token is None:
+            log.info("Undo on %s refused: nothing kept under command %s", cid, str(_obj(value).get("of"))[:64])
             raise _Refuse("invalid_value", "There's nothing to undo on these lights.")
         return apply.undo(token, admin=admin)
     if control == "gemstone_keep_on":

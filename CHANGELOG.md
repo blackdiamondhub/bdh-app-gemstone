@@ -7,9 +7,13 @@
   ("Not changed") and the design stayed on. The page now undoes each light by the id the hub
   answered for its try. A test now runs Show on house and Back through the real hub.
 - When Back is refused or not sent, "On house" and Now playing stay on the design that is still
-  on the lights, instead of jumping back to the earlier pattern.
-- A refused Back now says so in the hub's words ("Not changed …", "Your design is still on the
-  lights."), in grey with no Try again, since trying again can't help.
+  on the lights, instead of jumping back to the earlier pattern. Only the lights whose undo
+  definitely didn't go keep the design; a light whose undo went keeps its undo result.
+- A refused Back now says "Lights not put back · Your design is still on the lights." in grey,
+  with no Try again, since trying again can't help. The hub's reason goes to the log.
+- The Autopilot card no longer says "Off for the night" (or "Comes on at …") while a light is on.
+- The real-hub undo test now fails, rather than skips, in the hub job when the hub's test helper
+  is missing.
 
 ## 0.3.0b5
 

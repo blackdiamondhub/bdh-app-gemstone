@@ -498,3 +498,19 @@ test('refusalOf: every light refused is the hub refusal in its own words; anythi
   assert.deepEqual(core.refusalOf([{ id: 'house', state: 'refused', text: words },
     { id: 'tub', state: 'failed', reason: 'superseded', superseded: true }]).words, words.words);
 });
+test('notUndone: only a light whose undo definitely didn\u2019t go goes back to the try', () => {
+  // The rows Core.command gives: one per light.
+  const rows = [
+    { id: 'house', state: 'dispatched', final: true, sent: true },             // Sent: keeps its result
+    { id: 'tub', state: 'refused', reason: 'invalid_value' },                  // refused: still the try
+    { id: 'shed', state: 'confirmed', ok: true, confirmed: true },             // Confirmed: undone
+    { id: 'eave', state: 'observed', ok: true },
+    { id: 'porch', state: 'timed_out', unconfirmed: true },                    // maybe: not claimed either way
+    { id: 'deck', state: 'failed', reason: 'superseded', superseded: true },  // the newer command decides
+    { id: 'gate', state: 'failed', reason: 'busy' },                           // not sent
+    { id: 'dock', code: 'error', error: 'Not sent' },                          // never posted
+  ];
+  assert.deepEqual(core.notUndone(rows), ['tub', 'gate', 'dock']);
+  assert.deepEqual(core.notUndone([]), []);
+  assert.deepEqual(core.notUndone(undefined), []);
+});
