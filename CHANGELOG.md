@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0b5
+
+- "Show on house" works again. A new design went to Gemstone with an empty pattern reference,
+  which Gemstone refuses (HTTP 400), so every preview ended "Not confirmed" without changing the
+  lights. New designs and solid colours now name themselves as their reference, the body Gemstone
+  accepted on the real light. The test cloud now refuses an empty reference the same way.
+
 ## 0.3.0b4
 
 Fixes from the live test at Mercer Island (Dec 11).

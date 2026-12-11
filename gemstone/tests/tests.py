@@ -81,6 +81,33 @@ def cloud_pattern_id(pid):
         raise GemstoneValueError("Invalid Pattern property: Value for Pattern Id is not a valid UUID.")
 
 
+def cloud_pattern_body(body):
+    """play/pattern's body rules, as the real cloud answered them (live MI 12-11, BDL-Gemstone):
+
+    - ``referencePatternId: null`` -> 400 "Invalid Pattern property: Reference Pattern Id cannot be null."
+    - ``referencePatternId`` set to a string (the pattern's own id) -> played;
+    - no ``referencePatternId`` key at all (a saved design's own body) -> played.
+    """
+    from pygemstone import GemstoneApiError
+
+    def bad(what):
+        raise GemstoneApiError(400, json.dumps({"error": f"Invalid Pattern property: {what}"}))
+
+    if "referencePatternId" in body and not isinstance(body["referencePatternId"], str):
+        bad("Reference Pattern Id cannot be null.")
+    if not isinstance(body.get("name"), str):
+        bad("Name cannot be null.")
+    colors = body.get("colors")
+    if not isinstance(colors, list) or not colors or not all(isinstance(c, int) for c in colors):
+        bad("Colors must be a list of numbers.")
+    for key in ("animation",):
+        if not isinstance(body.get(key), str):
+            bad(f"{key} cannot be null.")
+    for key in ("brightness", "speed"):
+        if not isinstance(body.get(key), int):
+            bad(f"{key} must be a number.")
+
+
 class FakeGemstone:
     """An in-memory Gemstone cloud with two controllers."""
 
@@ -185,6 +212,7 @@ class FakeGemstone:
 
     async def play_pattern(self, cid, pattern):
         cloud_pattern_id(pattern.id)
+        cloud_pattern_body(pattern.to_api())
         await self._write("play", cid, pattern.name)
         self.states[cid].update(onState=True, pattern=dict(pattern.to_api()))
         return self.tx_reply("play", cid)

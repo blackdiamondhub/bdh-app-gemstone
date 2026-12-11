@@ -2256,3 +2256,62 @@ class UnknownOutcomeLogTests(TestCase):
                 self.assertIn(want, text)
                 self.assertNotIn("upstream", text)
                 self.assertNotIn("Bad", text)
+
+
+class VendorPatternBodyTests(ConnectorCase):
+    """Live MI 12-11: every "Show on house" got HTTP 400 because a new design went out with
+    ``referencePatternId: null``. The fake cloud now answers play/pattern the way the real one did
+    (``tests.cloud_pattern_body``), and every body the app builds is held to it."""
+
+    # The exact bodies sent to BDL-Gemstone, and the cloud's answers.
+    REJECTED = {"id": "af6c6281-0093-476b-a0de-b8acad3b3de3", "name": "Untitled",
+                "colors": [131811, 1156610, 7267837, 26367], "animation": "starry", "brightness": 255,
+                "speed": 128, "direction": 0, "backgroundColor": 0, "referencePatternId": None}
+    ACCEPTED = (dict(REJECTED, id="7eb9543e-6299-4fa2-81a9-120d40ae29ae",
+                     referencePatternId="7eb9543e-6299-4fa2-81a9-120d40ae29ae"),
+                {k: v for k, v in REJECTED.items() if k != "referencePatternId"})  # a saved design's shape
+    LIVE_VALUE = {"spec": {"colors": ["#e3262b", "#1fa64a", "#fdf4bc", "#ffb800"], "animation": "starry",
+                           "brightness": 100, "speed": 128, "direction": 0, "name": "Untitled"}, "start": True}
+
+    def test_the_fake_cloud_answers_the_recorded_bodies_as_the_real_one_did(self):
+        from pygemstone import GemstoneApiError
+
+        from .tests import cloud_pattern_body
+        with self.assertRaises(GemstoneApiError) as caught:
+            cloud_pattern_body(self.REJECTED)
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn("Reference Pattern Id cannot be null", caught.exception.body)
+        for body in self.ACCEPTED:
+            cloud_pattern_body(body)
+
+    def test_every_design_and_solid_the_app_builds_is_a_body_the_cloud_takes(self):
+        from .tests import cloud_pattern_body
+        specs = []
+        for animation in sorted(contract.ANIMATION_NAMES):
+            specs.append({"colors": ["#ff0000", "#00ff00"], "animation": animation})
+            if animation in core.PARAMS:
+                params = {ui: 3 for _, _, ui in core.PARAMS[animation]}
+                specs.append({"colors": ["#ff0000"], "animation": animation, "params": params,
+                              "background": "#000010"})
+        for spec_ in specs:
+            pid = "0b5e0000-0000-4000-8000-000000000001"
+            with self.subTest(spec=spec_):
+                body = core.pattern_from_spec(spec_, pattern_id=pid).to_api()
+                cloud_pattern_body(body)
+                self.assertEqual(body["referencePatternId"], pid)
+        for color in ("#ff0000", core.WARM_HEX):
+            with self.subTest(solid=color):
+                body = core.solid_pattern(color).to_api()
+                cloud_pattern_body(body)
+                self.assertEqual(body["referencePatternId"], body["id"])
+
+    def test_the_live_preview_now_plays(self):
+        keys = self.connect("house")
+        self.fake.writes.clear()
+        state, reason = self.send(keys["house"], "gemstone_preview", self.LIVE_VALUE, correlation_id="try-1")
+        self.assertIn(state, ("dispatched", "observed", "confirmed"), reason)
+        played = self.fake.states["house"]["pattern"]
+        self.assertEqual((played["name"], played["animation"]), ("Untitled", "starry"))
+        self.assertEqual(played["referencePatternId"], played["id"])
+        state, reason = self.send(keys["house"], "gemstone_play", {"color": "#00ff00", "name": "Green"})
+        self.assertIn(state, ("dispatched", "observed", "confirmed"), reason)
