@@ -124,6 +124,17 @@
     // on, 8 s; a one-line success 4 s. A tap closes it; a finger or pointer on it holds it.
     const kind = err && err !== 'sent' ? (err === 'warn' ? 'warn' : 'err') : err === 'sent' || action ? 'sent' : 'ok';
     Core.showToast(t, Core.TOAST_MS[kind]);
+    placeToast(t);
+  }
+  // On a wide Create page the toast sits over the preview column (above "Show on house"), never over
+  // the controls beside it.
+  function placeToast(t) {
+    const cl = root.classList.contains('in-create') && !window.matchMedia('(max-width: 700px)').matches
+      && root.querySelector('#v-create .c-left');
+    const box = cl && cl.getBoundingClientRect(), o = t.offsetParent && t.offsetParent.getBoundingClientRect();
+    if (!box || !box.width || !o) { t.style.left = t.style.maxWidth = ''; return; }
+    t.style.left = (box.left - o.left + box.width / 2) + 'px';
+    t.style.maxWidth = Math.max(280, box.width - 32) + 'px';
   }
   // "Not confirmed" isn't a failure (it may have changed): no red.
   const fail = (e) => toast(e.message || String(e), !(e && e.unconfirmed));
@@ -269,15 +280,21 @@
     set(ctrl, runs) {
       const lay = (ctrl && ctrl.layout) || { photo: false, runs: [] };
       const key = ctrl ? ctrl.id + '|' + (lay.photo ? lay.v : 'drawing') : 'none';
-      const commit = () => {
+      const commit = (noPhoto) => {
         this.ctrl = ctrl;
-        this.photo = !!(ctrl && lay.photo);
-        this.aspect = aspectOf(lay);
-        this.runs = runs || lay.runs || [];
+        this.photo = !!(ctrl && lay.photo) && !noPhoto;
+        this.aspect = noPhoto ? 2 : aspectOf(lay);
+        // A photo that won't load: the drawing with its own run along the eave (layout.default_layout).
+        this.runs = noPhoto ? [{ points: [[0.12, 0.42], [0.88, 0.42]] }] : runs || lay.runs || [];
         this.size = '';
       };
+      const drawing = () => {
+        this.blur.style.backgroundImage = '';
+        this.pic.innerHTML = '<svg viewBox="0 0 1000 500" preserveAspectRatio="none" style="width:100%;height:100%;display:block">' + HOUSE + '</svg>';
+      };
       this.want = key;
-      if (key === this.key) { this.loading = ''; commit(); return; }
+      // A photo that didn't load stays the drawing on every render of the same key (not the photo's layout).
+      if (key === this.key) { this.loading = ''; commit(this.failed === key); return; }
       if (ctrl && lay.photo) {
         // Swap picture, aspect and lights together only once the new photo is
         // decoded, so it never shows stretched into the old one's shape.
@@ -287,24 +304,26 @@
         img.src = photoUrl(ctrl);
         img.alt = '';
         img.style.cssText = 'width:100%;height:100%;display:block';
-        const swap = () => {
+        const swap = (failed) => {
           if (this.want !== key) return;
           this.loading = '';
           this.key = key;
           this.pic.textContent = '';
+          // A photo that won't load (not on this hub, gone): the built-in drawing, never a broken image.
+          if (failed === true) { this.failed = key; drawing(); commit(true); this.fit(); this.drawn = ''; return; }
+          this.failed = '';
           this.pic.appendChild(img);
           this.blur.style.backgroundImage = 'url("' + photoUrl(ctrl) + '")';
           commit();
           this.fit();
           this.drawn = '';
         };
-        (img.decode ? img.decode() : Promise.resolve()).then(swap, swap);
+        (img.decode ? img.decode() : Promise.resolve()).then(() => swap(false), () => swap(true));
         return;
       }
       this.key = key;
       this.loading = '';
-      this.blur.style.backgroundImage = '';
-      this.pic.innerHTML = '<svg viewBox="0 0 1000 500" preserveAspectRatio="none" style="width:100%;height:100%;display:block">' + HOUSE + '</svg>';
+      drawing();
       commit();
     }
     fit() {
@@ -405,7 +424,14 @@
       const small = this.opts.small;
       const r = small ? 1.8 : 2.8, gr = small ? 5 : 8;
       if (!on || !pattern) {
-        g.fillStyle = 'rgba(120,128,140,.45)';
+        // Off: grey. On with no known pattern: plain dim white, never colours it isn't playing.
+        g.fillStyle = on ? 'rgba(255,255,255,.35)' : 'rgba(120,128,140,.45)';
+        this.dots.forEach(([x, y]) => { g.beginPath(); g.arc(x, y, r * 0.8, 0, 7); g.fill(); });
+        return;
+      }
+      // No colours known (the connector sends ["#000000"] for none): plain dim white, not dark dots.
+      if (!pattern.colors || !pattern.colors.some((c) => c && String(c).toLowerCase() !== '#000000')) {
+        g.fillStyle = 'rgba(255,255,255,.35)';
         this.dots.forEach(([x, y]) => { g.beginPath(); g.arc(x, y, r * 0.8, 0, 7); g.fill(); });
         return;
       }
@@ -806,6 +832,7 @@
 
   function renderShell() {
     root.querySelectorAll('.ri').forEach((a) => a.classList.toggle('on', a.dataset.view === view));
+    root.classList.toggle('in-create', view === 'create');  // the toast sits above "Show on house"
     VIEWS.forEach((v) => { const sec = $('v-' + v); if (sec) sec.hidden = v !== view; });
     renderMsg();
   }
@@ -1723,6 +1750,16 @@
     const c = selCtrls()[0], st = (c && c.state) || {};
     return { on: !!st.on, name: st.on && st.pattern ? st.pattern.name || 'a pattern' : '' };
   }
+  // A try whose start has an unknown outcome ("Not confirmed"): "On house" and Now playing keep what was
+  // last confirmed (the state before the try), the same hold as a confirmed change (GemstoneCore.applyHeld):
+  // a reading that shows the try's pattern replaces it only once HELD_LAG has passed.
+  function holdBefore(t) {
+    const at = Date.now() / 1000;
+    t.before.forEach(([c, st]) => {
+      st = st || {};
+      HELD[String(c.id)] = { on: !!st.on, pattern: st.on ? st.pattern || null : null, at };
+    });
+  }
   async function startTry() {
     // Only connected lights are tried on; a light the hub can't change is left as it is.
     const list = selCtrls(), ids = list.map((c) => c.id);
@@ -1747,9 +1784,11 @@
           T = null;
           clearTimeout(t.timer);
           t.before.forEach(([c, st]) => { c.state = st; });
+          if (e && e.unconfirmed) holdBefore(t);
           renderView();
         }
-        toast('Couldn\u2019t reach the lights', true, { label: 'Try again', onTap: startTry });
+        const ft = Core.tryFailToast(e);
+        toast(ft.parts, ft.err, ft.retry ? { label: 'Try again', onTap: startTry } : undefined);
       }
     } finally {
       pending--;

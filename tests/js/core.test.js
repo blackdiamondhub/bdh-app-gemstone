@@ -398,3 +398,74 @@ test('dimOf: brightness dims both glow and core, monotonically, never to black',
   }
   assert.ok(core.dimOf({ brightness: 60 })[1] < 0.6, 'core must dim visibly for the slim preview');
 });
+
+// Live MI 12-11: "Now playing" went back to the old pattern 2 s after a confirmed play. Gemstone's
+// cloud shows a change seconds late, so a reading taken after the confirmation still had the old
+// pattern, and any newer reading replaced the held one.
+test('applyHeld keeps a confirmed change against a newer reading the cloud has not caught up with', () => {
+  const eric = { id: 'p-eric', name: 'Eric' }, cougars = { id: 'p-cougs', name: 'Cougars' };
+  const mk = (readAt, pattern, on = true) => [{ id: 6, state: { on, pattern, read_at: readAt } }];
+  let held = { 6: { on: true, pattern: eric, at: 100 } };
+  let c = mk(102, cougars);  // newer, still the old pattern
+  core.applyHeld(c, held);
+  assert.equal(c[0].state.pattern.name, 'Eric');
+  assert.ok(held[6], 'still held');
+  c = mk(102, cougars, false);  // newer, still off (an "on" the cloud hasn't shown)
+  core.applyHeld(c, held);
+  assert.equal(c[0].state.on, true);
+  c = mk(99, cougars);  // older: never replaces it
+  core.applyHeld(c, held);
+  assert.equal(c[0].state.pattern.name, 'Eric');
+  c = mk(103, { id: 'p-eric', name: 'Eric' });  // the cloud caught up: the reading takes over
+  core.applyHeld(c, held);
+  assert.equal(held[6], undefined);
+  // Someone changed it since: a reading that still disagrees after HELD_LAG replaces it.
+  held = { 6: { on: true, pattern: eric, at: 100 } };
+  c = mk(100 + core.HELD_LAG + 1, cougars);
+  core.applyHeld(c, held);
+  assert.equal(c[0].state.pattern.name, 'Cougars');
+  assert.equal(held[6], undefined);
+  // A held "off" is agreed with by any reading that is off.
+  held = { 6: { on: false, pattern: null, at: 100 } };
+  c = mk(101, cougars, false);
+  core.applyHeld(c, held);
+  assert.equal(held[6], undefined);
+});
+
+// Review of 0.3.0b4: a newer reading that named no pattern (on, pattern unknown) counted as agreeing
+// and dropped the held pattern at once.
+test('applyHeld: a reading without a pattern is not agreement; the held pattern stays until named or HELD_LAG', () => {
+  const eric = { id: 'p-eric', name: 'Eric' };
+  const mk = (readAt, pattern) => [{ id: 6, state: { on: true, pattern, read_at: readAt } }];
+  const held = { 6: { on: true, pattern: eric, at: 100 } };
+  for (const none of [null, undefined]) {
+    const c = mk(105, none);
+    core.applyHeld(c, held);
+    assert.equal(c[0].state.pattern.name, 'Eric');
+    assert.ok(held[6], 'still held');
+  }
+  const named = mk(106, { id: 'p-eric', name: 'Eric' });
+  core.applyHeld(named, held);
+  assert.equal(held[6], undefined, 'a reading naming it ends the hold');
+  const h2 = { 6: { on: true, pattern: eric, at: 100 } };
+  const late = mk(100 + core.HELD_LAG + 1, null);
+  core.applyHeld(late, h2);
+  assert.equal(h2[6], undefined, 'HELD_LAG passed: the reading stands');
+  // A held pattern by name only (no id): the same.
+  const h3 = { 6: { on: true, pattern: { name: 'Mine' }, at: 100 } };
+  core.applyHeld(mk(101, null), h3);
+  assert.ok(h3[6]);
+});
+
+// Live MI 12-11: a "Show on house" whose outcome was unknown said "Couldn't reach the lights · Try
+// again", the not-sent words, inviting a second send of something that may have gone out.
+test('tryFailToast: maybe sent is amber Not confirmed with no Try again; not sent is red with it', () => {
+  const unk = core.tryFailToast(Object.assign(new Error('x'), { unconfirmed: true }));
+  assert.equal(unk.err, 'warn');
+  assert.equal(unk.retry, false);
+  assert.deepEqual(unk.parts, [{ b: 'Not confirmed' }, { line: 'The lights may not have changed. Check them, then try again.' }]);
+  assert.ok(!JSON.stringify(unk.parts).includes('reach'));
+  const bad = core.tryFailToast(new Error('Gemstone didn\u2019t answer. Nothing was sent.'));
+  assert.equal(bad.err, true);
+  assert.equal(bad.retry, true);
+});

@@ -24,6 +24,7 @@ import inspect
 import logging
 import os
 import threading
+import time
 
 from bdh_sdk import appliances as ap
 from bdh_sdk.storage import app_state
@@ -55,6 +56,9 @@ _said: dict = {}
 def reset():
     """Forget what this process told the hub (tests; a new account)."""
     _said.clear()
+    with _follow_lock:
+        _follows.clear()
+        _follow_order.clear()
 
 
 def _forget_unconnected(keys):
@@ -236,13 +240,139 @@ def poke():
     _wake.set()
 
 
+# -- following a sent change ----------------------------------------------------------------------
+# Gemstone's cloud reports a change several seconds after it took it, so the poll a write pokes
+# (well under a second later) still reads the old state, and the next one (TICK) comes after the
+# hub's observe window has closed: power and brightness never settled. A change waiting for a
+# reading is followed: its controller is read again every FOLLOW_EVERY seconds, uncached, and
+# reported, until a reading shows the value it was sent or its window (``observe_by``) ends.
+
+FOLLOW_EVERY = 2.0
+#: The sensor that shows each followed control.
+FOLLOWS = {"power": "on", "brightness_pct": "brightness_pct"}
+#: (cid, control) -> _Follow. One entry per control, so a brightness edit never ends a power follow.
+_follows: dict = {}
+#: (cid, control) -> the newest write order seen, so a late completion of an older write never brings
+#: back an entry a newer one replaced (or one that already ended).
+_follow_order: dict = {}
+_follow_lock = threading.Lock()
+#: Wall clock for follow deadlines (``observe_by`` is epoch s); tests replace it.
+_clock = time.time
+
+
+class _Follow(tuple):
+    """``(key, until, want, account, order)``: hub key, deadline (epoch s), the sensor values that end
+    it, the account hash that sent the write, and its write order (the hub's ``issued_at``, command id)."""
+    __slots__ = ()
+
+    def __new__(cls, key, until, want, account, order):
+        return super().__new__(cls, (key, until, dict(want or {}), account, order))
+
+    key = property(lambda s: s[0])
+    until = property(lambda s: s[1])
+    want = property(lambda s: s[2])
+    account = property(lambda s: s[3])
+    order = property(lambda s: s[4])
+
+
+def follow(cid, key, until, want=None, *, control=None, account=None, order=None):
+    """Read controller ``cid`` (hub ``key``) every FOLLOW_EVERY s until ``until`` (epoch s), or until
+    a reading has every ``want`` sensor value. One entry per (cid, ``control``); a write older than the
+    newest one seen for it (``order``, the hub's write order) is ignored."""
+    order = order if order is not None else (_clock(), "")
+    k = (cid, control)
+    with _follow_lock:
+        last = _follow_order.get(k)
+        if last is not None and order < last:
+            return False
+        _follow_order[k] = order
+        _follows[k] = _Follow(key, until, want, account, order)
+    _wake.set()
+    return True
+
+
+def following():
+    with _follow_lock:
+        return dict(_follows)
+
+
+def _drop(k, entry):
+    with _follow_lock:
+        if _follows.get(k) is entry:
+            del _follows[k]
+
+
+def follow_once(now=None):
+    """One pass over the followed changes, in one operation: at most one read per controller.
+
+    Before each read: entries past their deadline are dropped (with or without credentials), and
+    entries sent through another account than the saved one are dropped unread. A follow read is
+    never retried and never logs in again: any error (a 429 included) drops that controller's
+    follows (the normal poll still runs). An entry ends when a reading shows its value and the
+    report was taken; a report the hub didn't take is tried again next pass, until the deadline.
+    """
+    clock = (lambda: now) if now is not None else _clock
+    items = list(following().items())
+    if not items:
+        return
+    by_cid: dict = {}
+    for k, entry in items:
+        by_cid.setdefault(k[0], []).append((k, entry))
+    try:  # the saved account asked of the hub now (a cached one would read through an old account)
+        saved = cloud.strict_saved()
+    except Exception:  # noqa: BLE001 - the hub can't say: no follow reads this pass
+        saved = ("", "")
+    with cloud.operation(saved, retry=False) as op:
+        creds = all(op.creds)
+        for cid, entries in by_cid.items():
+            t = clock()
+            live = []
+            for k, entry in entries:
+                if t > entry.until or not creds or entry.account != op.account:
+                    _drop(k, entry)
+                else:
+                    live.append((k, entry))
+            if not live:
+                continue
+            cloud.forget(f"state:{cid}")
+            try:
+                vals, read_at = values_at(cid)
+            except Exception as exc:  # noqa: BLE001 - a follow read is never retried
+                log.info("Gemstone follow-up read for %s failed (%s); not following it",
+                         live[0][1].key, type(exc).__name__)
+                for k, entry in live:
+                    _drop(k, entry)
+                continue
+            if not op.still_current():
+                return
+            key = live[0][1].key
+            took = _report(key, vals, read_at)
+            for k, entry in live:
+                if entry.want and all(vals.get(s) == v for s, v in entry.want.items()) and took:
+                    _drop(k, entry)
+
+
 def _run(stop):
     # Let the server finish starting before the first cloud call.
     _wake.wait(20)
+    due = 0.0
+    poked = True
     while not stop.is_set():
-        _wake.clear()
-        _guarded_tick()
-        _wake.wait(TICK)
+        if poked or time.monotonic() >= due:
+            _wake.clear()
+            _guarded_tick()
+            due = time.monotonic() + TICK
+        elif following():
+            _guarded_follow()
+        left = max(0.0, due - time.monotonic())
+        poked = _wake.wait(min(left, FOLLOW_EVERY) if following() else left)
+
+
+def _guarded_follow():
+    try:
+        follow_once()
+    except Exception as exc:  # noqa: BLE001 - keep polling; never log upstream text
+        log.error("Gemstone follow-up read failed (%s)", type(exc).__name__)
 
 
 def _guarded_tick():

@@ -300,10 +300,13 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .pop hr{border:0;border-top:1px solid var(--s3);margin:6px 8px;flex:none}
 .gs .pop input{height:64px;border-radius:14px;background:var(--bg);border:2px solid var(--blue);color:var(--t);font:inherit;font-size:22px;padding:0 18px;outline:0;flex:none}
 .gs .g-toast{position:absolute;left:50%;bottom:40px;transform:translateX(-50%);background:#f2f2f2;color:#111;border-radius:22px;padding:0 28px;min-height:80px;display:flex;align-items:center;gap:26px;font-size:22px;box-shadow:0 10px 40px #000a;z-index:30;max-width:1200px}
+/* On Create it never covers "Show on house" (84 px tall, 40 px up): it sits above it. Phones put it up top. */
+@media (min-width:701px){.gs.in-create .g-toast{bottom:150px}}
 .gs .g-toast.err{background:#ffdddd}
 .gs .g-toast.warn{background:#ffecc2}
 .gs .g-toast.sent{background:#e4e7ec}
 .gs .g-toast.sent #gs-toast-text>b:first-child:before{content:"i";display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin-right:10px;border-radius:50%;box-shadow:inset 0 0 0 2px #5b6470;color:#5b6470;font:italic 700 14px Georgia,serif;vertical-align:2px}
+.gs .g-toast.warn #gs-toast-text>b:first-child:before{content:"\26A0\FE0E";margin-right:10px;color:#8a5a00}
 .gs .g-toast .g-tline{display:block;font-size:.85em;margin-top:2px}
 .gs .g-toast .g-tact{min-height:56px;padding:0 12px;border-radius:14px}
 /* card ⋯ menu */

@@ -518,17 +518,35 @@
   const PAUSED_LINE = 'Control is paused for now. Try again later.';
   // The hero's state after a change Gemstone confirmed (it's final), until a later reading says
   // otherwise: ``held`` = { cid: { on, pattern, at } } (``at`` the hub's time of the confirmation, s).
-  // A reading taken after it (``read_at``) replaces it; an older one (a cached read) doesn't.
+  // A reading taken after it (``read_at``) that agrees with it replaces it; an older one (a cached
+  // read) doesn't. Gemstone's cloud reports a change several seconds late, so a newer reading that
+  // still disagrees only replaces it once HELD_LAG has passed (someone changed the lights since).
+  const HELD_LAG = 30;
+  // A reading that names no pattern doesn't agree with a held one: the held pattern stays until a
+  // reading names it, or HELD_LAG passes.
+  const heldAgrees = (st, hd) => !!st.on === !!hd.on
+    && (!hd.on || !hd.pattern || (!!st.pattern && ((hd.pattern.id != null && st.pattern.id === hd.pattern.id)
+      || (hd.pattern.id == null && st.pattern.name === hd.pattern.name))));
   function applyHeld(ctrls, held) {
     (ctrls || []).forEach((c) => {
       const hd = held[String(c.id)];
       if (!hd) return;
       const st = c.state || {};
-      if (st.read_at != null && hd.at != null && st.read_at > hd.at) { delete held[String(c.id)]; return; }
+      if (st.read_at != null && hd.at != null && st.read_at > hd.at
+        && (heldAgrees(st, hd) || st.read_at > hd.at + HELD_LAG)) { delete held[String(c.id)]; return; }
       c.state = Object.assign({}, st, { on: hd.on }, hd.pattern ? { pattern: hd.pattern } : {});
     });
   }
   const isStale = (results) => resultPhase(results) === 'superseded';
+  // The toast for a "Show on house" start that failed (``e`` from cmd): one that may have reached the
+  // lights (``unconfirmed``: the cloud didn't answer, the lights didn't show it) is amber "Not
+  // confirmed" with no "Try again" (that could change them twice); one that never went is red.
+  function tryFailToast(e) {
+    if (e && e.unconfirmed) {
+      return { parts: [{ b: 'Not confirmed' }, { line: PILL.unconfirmed.line }], err: 'warn', retry: false };
+    }
+    return { parts: 'Couldn\u2019t reach the lights', err: true, retry: true };
+  }
   // Result toasts (UX), from the moment one appears: a one-line success 4 s; "Sent" with what to check
   // 8 s; "Not confirmed" / "Not sent" (and other failures) 10 s.
   const TOAST_MS = { ok: 4000, sent: 8000, warn: 10000, err: 10000 };
@@ -568,7 +586,7 @@
     el.hidden = false;
     if (s.held) { T.clear(s.id); s.id = null; s.left = ms; } else s.arm(ms);
   }
-  const api = { PILL, PILL_MS, TOAST_MS, showToast, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, stayOffPassed, isStale, CONFIRMED_BY, PAUSED_LINE, applyHeld, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
+  const api = { PILL, PILL_MS, TOAST_MS, showToast, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, stayOffPassed, isStale, CONFIRMED_BY, PAUSED_LINE, applyHeld, HELD_LAG, tryFailToast, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
     dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;

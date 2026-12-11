@@ -471,24 +471,39 @@ def library() -> list[dict]:
 
 
 _playing_lock = threading.Lock()
+#: How long after the hub plays something on a controller its readings are not taken as someone
+#: else's play: Gemstone's cloud shows the old pattern for several seconds after a write, which
+#: counted the old pattern, then ours again, as outside plays (+3 for one play).
+OWN_SETTLE = 60.0
 
 
-def _mark_playing(by_cid: dict) -> None:
-    """Remember what each controller was last seen or told to play (``note_outside_plays``)."""
+def _mark_playing(by_cid: dict, *, ours: bool = True) -> None:
+    """Remember what each controller was last seen or told to play (``note_outside_plays``).
+    ``ours``: the hub just told it to (its readings settle for OWN_SETTLE seconds)."""
     with _playing_lock:
         store = app_state(APP)
         playing = dict(store.get("playing") or {})
-        playing.update({cid: str(pid) for cid, pid in by_cid.items() if pid})
+        marked = {cid: str(pid) for cid, pid in by_cid.items() if pid}
+        playing.update(marked)
         store.set("playing", playing)
+        if ours and marked:
+            at = dict(store.get("playing_at") or {})
+            at.update({cid: time.time() for cid in marked})
+            store.set("playing_at", at)
 
 
 def note_outside_plays(now=None) -> list[str]:
     """Count designs started somewhere else (the Gemstone app, a timer) as plays, so
     they show in Recently played. A design on several controllers counts once.
     Returns the pattern ids counted."""
-    seen = dict(app_state(APP).get("playing") or {})
+    store = app_state(APP)
+    seen = dict(store.get("playing") or {})
+    ours_at = dict(store.get("playing_at") or {})
+    wall = time.time()
     now_playing, counted = {}, []
     for c in controllers():
+        if wall - float(ours_at.get(c["id"]) or 0) < OWN_SETTLE:
+            continue  # the hub just played on it: the cloud may still show what was on before
         try:
             s = state(c["id"])
         except cloud.CloudError:
@@ -502,7 +517,7 @@ def note_outside_plays(now=None) -> list[str]:
     for pid in counted:
         record_play(pid, now)
     if now_playing:
-        _mark_playing(now_playing)
+        _mark_playing(now_playing, ours=False)
     return counted
 
 

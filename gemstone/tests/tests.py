@@ -501,6 +501,26 @@ class ServiceTests(Fresh, TestCase):
         cloud.forget("state:")
         self.assertEqual(service.note_outside_plays(NOW), [])
 
+    def test_a_hub_play_counts_once_while_the_cloud_catches_up(self):
+        """Live MI 12-11: one play counted +3. Gemstone's cloud shows the old pattern for seconds after
+        a write: that read counted the old pattern as someone else's play, the next counted ours again."""
+        service.note_outside_plays(NOW)  # first look: p-warm is on
+        before = json.loads(json.dumps(self.fake.states["house"]))
+        service.play(["house"], {"id": "p-ours"}, admin=True)
+        after = self.fake.states["house"]
+        self.fake.states["house"] = before  # the cloud still shows what was on
+        cloud.forget("state:")
+        self.assertEqual(service.note_outside_plays(NOW), [])
+        self.fake.states["house"] = after  # caught up
+        cloud.forget("state:")
+        self.assertEqual(service.note_outside_plays(NOW), [])
+        self.assertEqual((service.plays()["p-ours"]["n"], service.plays()["p-warm"]["n"]), (1, 1))
+        # Once the hub's play has settled, a play from the Gemstone app counts again.
+        self.fake.states["house"]["pattern"] = pat("p-ios", "1 on, 3 off Orange")
+        cloud.forget("state:")
+        with patch.object(core.time, "time", return_value=time.time() + core.OWN_SETTLE + 1):
+            self.assertEqual(service.note_outside_plays(NOW), ["p-ios"])
+
     def test_pattern_spec_validation(self):
         p = service.pattern_from_spec({"colors": ["#ff0000"], "animation": "chase", "brightness": 50})
         self.assertEqual((p.animation, p.brightness), ("chase", 128))
@@ -1635,11 +1655,13 @@ class PreviewDrawingTests(SimpleTestCase):
 
     def test_photo_swaps_only_once_decoded(self):
         """Switching hot tub <-> house briefly showed the new photo stretched into the old shape."""
-        body = self.js[self.js.index("const swap = () => {"):self.js.index("    fit() {")]
+        body = self.js[self.js.index("const swap = (failed) => {"):self.js.index("    fit() {")]
         self.assertIn("img.decode", body)
         self.assertIn("if (this.want !== key) return;", body)
-        # picture, aspect and lights change in the same step
+        # picture, aspect and lights change in the same step (a photo that loaded)
         swap = body[:body.index("};")]
+        swap = swap[swap.index("if (failed === true)"):]
+        swap = swap[swap.index("\n"):]
         self.assertLess(swap.index("appendChild(img)"), swap.index("commit()"))
         self.assertLess(swap.index("commit()"), swap.index("this.fit()"))
 
