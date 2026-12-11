@@ -753,13 +753,17 @@ class TonightPageTests(ConnectorCase):
 
     def test_lights_stay_off_tonight_sent_names_tonights_on_time_and_keeps_the_hero(self):
         import re
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
 
         from gemstone.connector import reads
         self._staged("gemstone_dark_tonight")
         # Tonight's on time (the test site has no sunset, so set it): the Sent line names it.
         real = reads.schedule
         self.enterContext(mock.patch.object(reads, "schedule", lambda *a, **k: dict(real(*a, **k), on_at="16:45")))
-        page = self.open()
+        # The page's clock is pinned before the on time: after it the line says to check the lights now
+        # (test_stay_off_after_the_on_time_passed_*), so an unpinned clock failed every evening.
+        page = self.open(at=datetime(2026, 12, 10, 14, 0, tzinfo=ZoneInfo("America/Los_Angeles")))
         hero = page.inner_text("#t-name")
         before = self._chip(page)
         self._sched(page)
