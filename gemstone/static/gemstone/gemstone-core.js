@@ -522,9 +522,11 @@
   // read) doesn't. Gemstone's cloud reports a change several seconds late, so a newer reading that
   // still disagrees only replaces it once HELD_LAG has passed (someone changed the lights since).
   const HELD_LAG = 30;
+  // A reading that names no pattern doesn't agree with a held one: the held pattern stays until a
+  // reading names it, or HELD_LAG passes.
   const heldAgrees = (st, hd) => !!st.on === !!hd.on
-    && (!hd.on || !hd.pattern || !st.pattern || (hd.pattern.id != null && st.pattern.id === hd.pattern.id)
-      || (hd.pattern.id == null && st.pattern.name === hd.pattern.name));
+    && (!hd.on || !hd.pattern || (!!st.pattern && ((hd.pattern.id != null && st.pattern.id === hd.pattern.id)
+      || (hd.pattern.id == null && st.pattern.name === hd.pattern.name))));
   function applyHeld(ctrls, held) {
     (ctrls || []).forEach((c) => {
       const hd = held[String(c.id)];

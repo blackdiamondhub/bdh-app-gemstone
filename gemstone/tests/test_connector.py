@@ -560,7 +560,7 @@ class Sdk067Tests(ConnectorCase):
                 cloud.forget()
                 self.assertEqual(self.send(key, control, value), ("dispatched", None))
                 command = list(self.hub.commands)[-1]
-                self.assertEqual(worker.following()[cid][2], {sensor: value})
+                self.assertEqual(worker.following()[(cid, control)].want, {sensor: value})
                 real, lag = self.fake.device_state, {"n": 2}
 
                 async def lagging(c, real=real, lag=lag, stale=stale, cid=cid):
@@ -578,17 +578,17 @@ class Sdk067Tests(ConnectorCase):
                     worker.follow_once()  # caught up
                 got = self.hub.status(command)
                 self.assertEqual((got.state, got.value_observed), ("observed", value))
-                self.assertNotIn(cid, worker.following())  # seen: no more follow-up reads
+                self.assertNotIn((cid, control), worker.following())  # seen: no more follow-up reads
 
     def test_a_change_is_followed_only_until_the_hub_stops_looking(self):
         h = self.keys["house"]
         self.send(h, "power", False)
-        until = worker.following()["house"][1]
+        until = worker.following()[("house", "power")].until
         self.fake.states["house"]["onState"] = True  # never shows it
         worker.follow_once(now=until - 1)
-        self.assertIn("house", worker.following())
+        self.assertIn(("house", "power"), worker.following())
         worker.follow_once(now=until + 1)
-        self.assertNotIn("house", worker.following())
+        self.assertNotIn(("house", "power"), worker.following())
 
     def test_a_change_that_sent_nothing_or_is_confirmed_is_not_followed(self):
         self.send(self.keys["tub"], "brightness_pct", 50)  # off: nothing written
@@ -2082,6 +2082,156 @@ class FollowLoopTests(TestCase):
         self.assertFalse(t.is_alive(), "the worker loop never read the followed lights")
         self.assertEqual((len(ticks), len(follows)), (1, 3))  # one poll (the poke), then follow-ups only
 
+
+class FollowReviewTests(ConnectorCase):
+    """Review of 0.3.0b4: follows are per (controller, control) in the hub's write order, pinned to the
+    account that sent them, never retried, deadline-checked per read, and queued only once a vendor write
+    started."""
+
+    def setUp(self):
+        super().setUp()
+        self.keys = self.connect("house", "tub")
+        self.reads = []
+        real = self.fake.device_state
+
+        async def counted(cid, real=real):
+            self.reads.append(cid)
+            return await real(cid)
+        p = patch.object(self.fake, "device_state", counted)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fol(self, cid, control, want, order, until=9e9):
+        return worker.follow(cid, self.keys[cid], until, want, control=control, account=self.account, order=order)
+
+    # 1: the account that sent it
+    def test_a_follow_queued_before_a_credential_change_is_dropped_unread(self):
+        self.assertEqual(self.send(self.keys["house"], "power", False)[0], "dispatched")
+        self.assertIn(("house", "power"), worker.following())
+        self.broker.settings[("gemstone", "gemstone_email")] = OTHER  # between enqueue and poll
+        self.reads.clear()
+        worker.follow_once()
+        self.assertEqual(worker.following(), {})
+        self.assertEqual(self.reads, [], "read through the new account")
+
+    # 2: per (controller, control), one read per controller, write order
+    def test_a_brightness_edit_does_not_end_a_pending_power_follow(self):
+        self.fol("house", "power", {"on": False}, (1.0, "a"))
+        self.fol("house", "brightness_pct", {"brightness_pct": 40}, (2.0, "b"))
+        self.assertEqual(set(worker.following()), {("house", "power"), ("house", "brightness_pct")})
+        # The cloud shows the brightness, not yet the power.
+        self.fake.states["house"].update(onState=True)
+        self.fake.states["house"]["pattern"]["brightness"] = 102  # 40 %
+        self.reads.clear()
+        worker.follow_once()
+        self.assertEqual(self.reads, ["house"], "one read per controller per pass")
+        self.assertEqual(set(worker.following()), {("house", "power")})
+        self.fake.states["house"]["onState"] = False
+        worker.follow_once()
+        self.assertEqual(worker.following(), {})
+
+    def test_a_late_completion_never_brings_back_a_superseded_follow(self):
+        self.assertTrue(self.fol("house", "power", {"on": False}, (10.0, "new")))
+        self.assertFalse(self.fol("house", "power", {"on": True}, (5.0, "old")))  # finished after the newer
+        self.assertEqual(worker.following()[("house", "power")].want, {"on": False})
+        self.fake.states["house"]["onState"] = False
+        worker.follow_once()  # the newer one is seen and ends
+        self.assertEqual(worker.following(), {})
+        self.assertFalse(self.fol("house", "power", {"on": True}, (5.0, "old")))  # ... and stays ended
+        self.assertEqual(worker.following(), {})
+
+    # 3: never retried, deadline per read, no-credentials expiry, a report the hub didn't take
+    def test_a_429_drops_the_follow_with_one_read_and_no_retry(self):
+        self.fol("house", "power", {"on": False}, (1.0, "a"))
+
+        class GemstoneApiError(Exception):
+            status = 429
+
+        async def limited(cid):
+            self.reads.append(cid)
+            raise GemstoneApiError("Too Many Requests")
+        logins = []
+        real_factory = cloud.client_factory
+
+        async def factory(*creds):
+            logins.append(1)
+            return await real_factory(*creds)
+        with patch.object(self.fake, "device_state", limited), patch.object(cloud, "client_factory", factory):
+            cloud.reset()
+            worker.follow_once()
+        self.assertEqual(self.reads, ["house"], "retried")
+        self.assertLessEqual(len(logins), 1, "logged in again to retry")
+        self.assertEqual(worker.following(), {})
+
+    def test_the_deadline_is_checked_before_each_read(self):
+        self.fol("house", "power", {"on": False}, (1.0, "a"), until=100)
+        self.fol("tub", "power", {"on": True}, (1.0, "b"), until=100)
+        times = iter([99, 101])  # the house read took the pass past the tub's deadline
+        with patch.object(worker, "_clock", lambda: next(times)):
+            self.reads.clear()
+            worker.follow_once()
+        self.assertEqual(self.reads, ["house"])
+        self.assertNotIn(("tub", "power"), worker.following())
+        self.assertIn(("house", "power"), worker.following())
+
+    def test_expired_follows_are_dropped_without_credentials(self):
+        self.fol("house", "power", {"on": False}, (1.0, "a"), until=100)
+        self.broker.settings[("gemstone", "gemstone_email")] = ""
+        self.reads.clear()
+        worker.follow_once(now=200)
+        self.assertEqual(worker.following(), {})
+        self.assertEqual(self.reads, [])
+
+    def test_a_match_the_hub_did_not_take_is_kept_and_tried_again(self):
+        self.fol("house", "power", {"on": False}, (1.0, "a"))
+        self.fake.states["house"]["onState"] = False
+        with patch.object(ap, "report", lambda *a, **k: False):
+            worker.follow_once()
+        self.assertIn(("house", "power"), worker.following())
+        worker.follow_once()
+        self.assertEqual(worker.following(), {})
+
+    # 4: queued at the real send boundary
+    def _send_stopped_after_permit(self, stop):
+        real = ap.preflight
+
+        def preflight(cmd):
+            out = real(cmd)
+            stop(cmd)
+            return out
+        with patch.object(ap, "preflight", preflight):
+            return self.send(self.keys["house"], "power", False)
+
+    def test_a_write_stopped_by_the_account_check_after_the_permit_is_not_followed(self):
+        def account(cmd):
+            self.broker.settings[("gemstone", "gemstone_email")] = OTHER
+        state, _ = self._send_stopped_after_permit(account)
+        self.assertEqual(self.fake.ops("on"), [])
+        self.assertEqual(worker.following(), {}, "followed a write that never went")
+        self.assertNotEqual(state, "refused")  # the permit was taken: uncertain, not refused
+
+    def test_a_write_stopped_by_the_send_deadline_after_the_permit_is_not_followed(self):
+        late = []
+
+        def deadline(cmd):
+            late.append(patch.object(ap, "_clock", lambda: cmd.send_by + 1))
+            late[-1].start()
+        try:
+            self._send_stopped_after_permit(deadline)
+        finally:
+            for p in late:
+                p.stop()
+        self.assertEqual(len(late), 1)
+        self.assertEqual(self.fake.ops("on"), [])
+        self.assertEqual(worker.following(), {})
+
+    def test_a_started_write_whose_reply_failed_is_still_followed(self):
+        async def lost(cid, on):
+            self.fake.writes.append(("on", cid))
+            raise ConnectionResetError("reply lost")
+        with patch.object(self.fake, "set_on_state", lost):
+            self.send(self.keys["house"], "power", False)
+        self.assertIn(("house", "power"), worker.following())
 class UnknownOutcomeLogTests(TestCase):
     """Live MI 12-11: a preview ended "outcome unknown (CloudError)" with nothing to say why. The log now
     names the vendor's HTTP status (a number), never its text."""

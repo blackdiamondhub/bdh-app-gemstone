@@ -285,9 +285,9 @@ class Operation:
     """One command, poll or page request against one Gemstone account. See the module docstring."""
 
     __slots__ = ("creds", "account", "send_by", "_client", "_generation", "_reusable", "_wrote",
-                 "_targets", "done", "_closed")
+                 "_targets", "done", "_closed", "_retry")
 
-    def __init__(self, creds, *, send_by=None):
+    def __init__(self, creds, *, send_by=None, retry=True):
         email, password = (tuple(creds) + ("", ""))[:2]
         object.__setattr__(self, "creds", (str(email or "").strip(), password or ""))
         object.__setattr__(self, "account", account_hash(self.creds))
@@ -299,6 +299,7 @@ class Operation:
         object.__setattr__(self, "_targets", None)
         object.__setattr__(self, "done", [])
         object.__setattr__(self, "_closed", False)
+        object.__setattr__(self, "_retry", bool(retry))
 
     def __setattr__(self, name, value):
         raise AttributeError("an Operation doesn't change once opened")
@@ -374,7 +375,7 @@ class Operation:
         except NotConfigured:
             raise
         except Exception as exc:
-            if _is_value_error(exc) or self._wrote:
+            if _is_value_error(exc) or self._wrote or not self._retry:
                 raise
             # Maybe a stale session. A read is tried once more with a fresh login of this
             # operation's own (never after this operation has written).
@@ -409,6 +410,11 @@ class Operation:
         return None
 
     # -- writes
+
+    @property
+    def wrote(self) -> bool:
+        """A vendor write started in this operation (sent, whatever its reply): the real send boundary."""
+        return self._wrote
 
     async def _send(self, fn):
         # Right at the write: past the command's send-by time, nothing goes out.
@@ -472,9 +478,9 @@ class Operation:
 
 
 @contextlib.contextmanager
-def operation(creds=None, *, send_by=None):
+def operation(creds=None, *, send_by=None, retry=True):
     """Open an :class:`Operation` for the block: ``creds`` (default: the saved account, read now)."""
-    op = Operation(saved_credentials() if creds is None else creds, send_by=send_by)
+    op = Operation(saved_credentials() if creds is None else creds, send_by=send_by, retry=retry)
     token = _current.set(op)
     try:
         yield op

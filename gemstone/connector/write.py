@@ -324,12 +324,14 @@ def execute(appliance, cmd):
         core.actor.reset(token)
         from . import worker
         worker.poke()
-        p = locals().get("permit")
-        if p is not None and p.passed and cmd.control in worker.FOLLOWS:
-            # Sent (or maybe sent): read the lights until they show it or the hub stops looking.
+        o = locals().get("op")
+        if o is not None and o.wrote and cmd.control in worker.FOLLOWS:
+            # A vendor write started (sent, maybe without a reply): read the lights until they show it or
+            # the hub stops looking. A write stopped before it went (account check, send-by) isn't followed.
             try:
                 worker.follow(cid, cmd.key, cmd.observe_by or cmd.send_by + 25,
-                              {worker.FOLLOWS[cmd.control]: cmd.value})
+                              {worker.FOLLOWS[cmd.control]: cmd.value}, control=cmd.control,
+                              account=o.account, order=(cmd.issued_at, str(cmd.command_id)))
             except Exception:  # noqa: BLE001 - the result stands; following is only for a faster reading
                 log.warning("Couldn't follow %s %s", cmd.control, cmd.attempt_id)
     if permit.confirmed and cmd.control in CONFIRMS and _CONFIRMED is not None:

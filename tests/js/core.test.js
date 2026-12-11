@@ -432,6 +432,31 @@ test('applyHeld keeps a confirmed change against a newer reading the cloud has n
   assert.equal(held[6], undefined);
 });
 
+// Review of 0.3.0b4: a newer reading that named no pattern (on, pattern unknown) counted as agreeing
+// and dropped the held pattern at once.
+test('applyHeld: a reading without a pattern is not agreement; the held pattern stays until named or HELD_LAG', () => {
+  const eric = { id: 'p-eric', name: 'Eric' };
+  const mk = (readAt, pattern) => [{ id: 6, state: { on: true, pattern, read_at: readAt } }];
+  const held = { 6: { on: true, pattern: eric, at: 100 } };
+  for (const none of [null, undefined]) {
+    const c = mk(105, none);
+    core.applyHeld(c, held);
+    assert.equal(c[0].state.pattern.name, 'Eric');
+    assert.ok(held[6], 'still held');
+  }
+  const named = mk(106, { id: 'p-eric', name: 'Eric' });
+  core.applyHeld(named, held);
+  assert.equal(held[6], undefined, 'a reading naming it ends the hold');
+  const h2 = { 6: { on: true, pattern: eric, at: 100 } };
+  const late = mk(100 + core.HELD_LAG + 1, null);
+  core.applyHeld(late, h2);
+  assert.equal(h2[6], undefined, 'HELD_LAG passed: the reading stands');
+  // A held pattern by name only (no id): the same.
+  const h3 = { 6: { on: true, pattern: { name: 'Mine' }, at: 100 } };
+  core.applyHeld(mk(101, null), h3);
+  assert.ok(h3[6]);
+});
+
 // Live MI 12-11: a "Show on house" whose outcome was unknown said "Couldn't reach the lights · Try
 // again", the not-sent words, inviting a second send of something that may have gone out.
 test('tryFailToast: maybe sent is amber Not confirmed with no Try again; not sent is red with it', () => {

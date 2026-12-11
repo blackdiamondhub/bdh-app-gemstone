@@ -306,6 +306,7 @@ body.gs-page{background:#0B0D10;overflow:hidden}
 .gs .g-toast.warn{background:#ffecc2}
 .gs .g-toast.sent{background:#e4e7ec}
 .gs .g-toast.sent #gs-toast-text>b:first-child:before{content:"i";display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin-right:10px;border-radius:50%;box-shadow:inset 0 0 0 2px #5b6470;color:#5b6470;font:italic 700 14px Georgia,serif;vertical-align:2px}
+.gs .g-toast.warn #gs-toast-text>b:first-child:before{content:"\26A0\FE0E";margin-right:10px;color:#8a5a00}
 .gs .g-toast .g-tline{display:block;font-size:.85em;margin-top:2px}
 .gs .g-toast .g-tact{min-height:56px;padding:0 12px;border-radius:14px}
 /* card ⋯ menu */

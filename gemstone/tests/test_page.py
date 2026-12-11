@@ -300,12 +300,39 @@ class TonightPageTests(ConnectorCase):
             vp = page.viewport_size
             page.screenshot(path=os.path.join(out, f"{name}-{vp['width']}.png"))
 
-    def test_a_photo_that_does_not_load_shows_the_drawing_and_the_title_whole(self):
-        """The light's photo is on another hub (404 here): the drawing, never a broken image."""
+    # Lit pixels on the Tonight picture's lights canvas: how many, how many coloured, how many green, and
+    # their mean height as a share of the picture (pic box), for the fallback drawing's eave dots.
+    DOTS = ("() => { const hero = document.getElementById('t-hero'); const cs = hero.querySelectorAll(':scope > canvas.scn');"
+            " const cv = cs[cs.length - 1], pic = hero.querySelector(':scope > .pic'); if (!cv || !pic) return null;"
+            " const k = cv.width / cv.getBoundingClientRect().width, d = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data;"
+            " let lit = 0, hue = 0, green = 0, white = 0, ys = 0;"
+            " for (let i = 0; i < d.length; i += 4) { if (d[i + 3] < 60) continue; lit++;"
+            " const mx = Math.max(d[i], d[i + 1], d[i + 2]), mn = Math.min(d[i], d[i + 1], d[i + 2]);"
+            " if (mx - mn > 40) hue++; if (mn > 200) white++; if (d[i + 1] > d[i] + 60 && d[i + 1] > d[i + 2] + 60) green++;"
+            " ys += Math.floor(i / 4 / cv.width) / k; }"
+            " const hr = hero.getBoundingClientRect(), pr = pic.getBoundingClientRect();"
+            " return { lit, hue, green, white, y: lit ? (hr.top + ys / lit - pr.top) / pr.height : null }; }")
+
+    def _photo_404(self):
         from bdh_sdk.storage import app_state
         for cid in ("house", "tub"):
             app_state("gemstone").set(f"layout:{cid}", {"photo": True, "v": 7, "aspect": 1.5,
                                                          "runs": [{"name": "A", "points": [[0.1, 0.5], [0.9, 0.5]]}]})
+
+    def _rerender(self, page):
+        gets = self.state_gets
+        cloud.forget()
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        self.pump_until(page, lambda: self.state_gets > gets)
+        page.wait_for_timeout(600)
+
+    def test_a_photo_that_does_not_load_shows_the_drawing_and_the_title_whole(self):
+        """The light's photo is on another hub (404 here): the drawing, never a broken image."""
+        from gemstone.connector import core
+        self._photo_404()
+        # What the house really plays: Warm white (warm white LEDs), as on MI.
+        self.fake.states["house"]["pattern"]["colors"] = [core.WARM_INT]
+        cloud.forget()  # the reading cached at set-up still says the fixture's colours
         for w, h in ((1920, 1080), (390, 844)):
             with self.subTest(width=w):
                 page = self.open(w, h)
@@ -321,20 +348,68 @@ class TonightPageTests(ConnectorCase):
                                               " return t.scrollWidth <= t.clientWidth + 1 && t.getBoundingClientRect().width > 0; }"))
                 self.shot(page, "photo-404")
 
+    def test_the_fallback_drawings_dots_are_the_playing_patterns_colours_or_dim_white(self):
+        """UX on 0.3.0b4: under "Warm white" the fallback drawing's eave showed other colours. The dots are
+        the playing pattern's colours; with none known, plain dim white."""
+        self._photo_404()
+        green = 0xFF00  # pure green on the controller
+        for colors, want in (([green], "green"), ([], "white"), (None, "white")):
+            with self.subTest(colors=colors):
+                if colors is None:  # on, playing a pattern the hub doesn't name
+                    self.fake.states["house"]["pattern"] = None
+                else:
+                    self.fake.states["house"]["pattern"]["colors"] = colors
+                    self.fake.states["house"]["pattern"]["animation"] = "motionless"
+                cloud.forget()
+                page = self.open(1280, 800)
+                page.wait_for_function("() => !!document.querySelector('#t-hero .pic svg')", timeout=20000)
+                page.wait_for_timeout(800)
+                d = page.evaluate(self.DOTS)
+                self.assertGreater(d["lit"], 0, d)
+                if want == "green":
+                    self.assertGreater(d["green"], 0, d)
+                    self.assertEqual(d["hue"], d["green"], f"colours other than the pattern's: {d}")
+                else:
+                    self.assertEqual(d["hue"], 0, f"colours on a pattern with none known: {d}")
+                    self.assertEqual(d["white"], d["lit"], f"not plain white (grey reads as off): {d}")
+
+    def test_the_fallback_drawing_stays_across_renders_of_the_same_light(self):
+        """Review of 0.3.0b4: a second render of the same light (a state poll) put the photo's layout back
+        (aspect and runs) under the drawing, so the dots left the eave."""
+        self._photo_404()
+        page = self.open(1280, 800)
+        page.wait_for_function("() => !!document.querySelector('#t-hero .pic svg')", timeout=20000)
+        page.wait_for_timeout(600)
+        first = page.evaluate(self.DOTS)
+        self.assertAlmostEqual(first["y"], 0.42, delta=0.03, msg=first)
+        for _ in range(2):
+            self._rerender(page)
+            d = page.evaluate(self.DOTS)
+            self.assertEqual(page.evaluate("() => document.querySelectorAll('#t-hero img').length"), 0)
+            self.assertAlmostEqual(d["y"], 0.42, delta=0.03, msg=d)
+
     def test_a_show_on_house_whose_outcome_is_unknown_is_amber_and_clear_of_the_button(self):
         """Live MI 12-11: the start's outcome was unknown (CloudError after the permit) and the page said
-        "Couldn't reach the lights · Try again" (the not-sent words) in a toast over "Show on house"."""
+        "Couldn't reach the lights · Try again" (the not-sent words) in a toast over "Show on house".
+
+        Hub response that triggers it (rewritten here): the gemstone_preview command's status
+        ``{"state": "timed_out", "reason": null, "final": true}`` (uncertain, the window ran out)."""
         def unknown(j):
             rec = self.hub.commands.get(j["command_id"]) or {}
             if rec.get("control") == "gemstone_preview":
                 return dict(j, state="timed_out", reason=None, final=True)
             return j
         self.rewrite = unknown
+        start = json.loads(json.dumps(self.fake.states))
         for w, h in ((1920, 1080), (390, 844)):
             with self.subTest(width=w):
+                self.fake.states.clear()
+                self.fake.states.update(json.loads(json.dumps(start)))  # each width starts from Warm white
+                cloud.forget()
                 page = self.open(w, h)
                 page.evaluate("() => { location.hash = '#create'; }")
                 page.wait_for_selector("#c-show", state="visible")
+                before = page.inner_text("#c-house-name")
                 page.click("#c-show")
                 self.wait(page, "() => /Not confirmed/.test(document.getElementById('gs-toast-text').textContent)")
                 t = page.evaluate("() => { const t = document.getElementById('gs-toast');"
@@ -348,6 +423,19 @@ class TonightPageTests(ConnectorCase):
                                         " return !(a.bottom <= b.top || a.top >= b.bottom || a.right <= b.left"
                                         " || a.left >= b.right); }")
                 self.assertFalse(overlap, "the toast covers Show on house")
+                if w > 700:
+                    # Inside the preview column: never over the colours, Speed or Brightness beside it.
+                    box = page.evaluate("() => { const a = document.getElementById('gs-toast').getBoundingClientRect(),"
+                                        " c = document.querySelector('#v-create .c-left').getBoundingClientRect();"
+                                        " return { l: a.left, r: a.right, cl: c.left, cr: c.right }; }")
+                    self.assertGreaterEqual(box["l"], box["cl"], box)
+                    self.assertLessEqual(box["r"], box["cr"], box)
+                    self.assertLessEqual(box["r"], 1200, box)
+                # "On house" keeps the last confirmed pattern although the lights now read as the try
+                # (the fake cloud took it): only a confirmed or observed result moves it.
+                self.assertNotEqual(self.fake.states["house"]["pattern"]["name"], before)
+                self._rerender(page)
+                self.assertEqual(page.inner_text("#c-house-name"), before)
                 self.shot(page, "preview-unknown")
 
     def test_an_older_hubs_final_sent_is_neutral_and_never_moves_the_hero(self):
