@@ -259,6 +259,9 @@ def pattern_from_spec(spec: dict, *, name: str = "", pattern_id: str = ""):
         direction=_clamp(spec.get("direction", 0), 0, 4, "direction"),
         background_color=hex_to_int(background) if background else 0,
         extra_parameters=params_api(animation, spec.get("params")),
+        # pygemstone sends a null referencePatternId otherwise, and play/pattern answers 400
+        # "Reference Pattern Id cannot be null" (live MI 12-11). A new design is its own reference.
+        reference_pattern_id=pattern_id,
     )
 
 
@@ -274,12 +277,14 @@ def solid_id(color: str) -> str:
 
 
 def solid_pattern(color: str, name: str = ""):
+    pid = solid_id(color)
     return _pattern_cls()(
-        id=solid_id(color),
+        id=pid,
         name=name or "Solid colour",
         colors=[hex_to_int(color)],
         animation="motionless",
         brightness=255,
+        reference_pattern_id=pid,  # never null: see pattern_from_spec
     )
 
 
