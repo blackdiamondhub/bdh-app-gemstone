@@ -469,3 +469,32 @@ test('tryFailToast: maybe sent is amber Not confirmed with no Try again; not sen
   assert.equal(bad.err, true);
   assert.equal(bad.retry, true);
 });
+test('undoOf: Back undoes each light by the hub command id of its start, never a correlation id', () => {
+  const of = core.undoOf([
+    { id: 'house', command_id: '28f22cb6-5e68-443d-bb49-0b40bd9e4dd6', state: 'confirmed', ok: true },
+    { id: 'tub', command_id: 'c2', state: 'timed_out', unconfirmed: true },   // may have applied: undo it
+    { id: 'shed', command_id: 'c3', state: 'refused' },                       // never went: nothing to undo
+    { id: 'eave', command_id: 'c4', state: 'failed' },
+    { id: 'porch', code: 'error', error: 'Not sent' },                         // no answer: no id
+  ]);
+  assert.deepEqual(of, { house: '28f22cb6-5e68-443d-bb49-0b40bd9e4dd6', tub: 'c2' });
+  assert.equal(core.undoOf([{ id: 'house', state: 'refused', command_id: 'x' }]), null);
+  assert.equal(core.undoOf([]), null);
+  assert.equal(core.undoOf(undefined), null);
+});
+
+test('refusalOf: every light refused is the hub refusal in its own words; anything else is not one', () => {
+  const words = { icon: 'info', words: 'Not changed: that value isn\u2019t allowed', tone: 'neutral', detail: '' };
+  assert.deepEqual(core.refusalOf([{ id: 'house', state: 'refused', reason: 'invalid_value', text: words }]),
+    { words: 'Not changed: that value isn\u2019t allowed', detail: '' });
+  assert.deepEqual(core.refusalOf([{ id: 'house', state: 'refused', reason: 'invalid_value' }]),
+    { words: 'Not changed', detail: '' });
+  // One light refused, one not sent at all: not a refusal (the red not-sent words speak).
+  assert.equal(core.refusalOf([{ id: 'house', state: 'refused', text: words }, { id: 'tub', code: 'error' }]), null);
+  assert.equal(core.refusalOf([{ id: 'house', state: 'refused', text: words }, { id: 'tub', state: 'confirmed', ok: true }]), null);
+  assert.equal(core.refusalOf([{ id: 'house', state: 'failed', reason: 'busy' }]), null);
+  assert.equal(core.refusalOf([]), null);
+  // A light a newer change replaced says nothing; the rest still speak.
+  assert.deepEqual(core.refusalOf([{ id: 'house', state: 'refused', text: words },
+    { id: 'tub', state: 'failed', reason: 'superseded', superseded: true }]).words, words.words);
+});

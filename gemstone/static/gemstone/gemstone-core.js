@@ -547,6 +547,26 @@
     }
     return { parts: 'Couldn\u2019t reach the lights', err: true, retry: true };
   }
+  // What Back undoes a "Show on house" start by: the hub's command id of the start on each light
+  // (``{ cid: command_id }``, from ``command``'s results). Never the page's correlation id: the hub
+  // rewrites that, so the connector never sees it. A light whose start was refused or failed has
+  // nothing to undo. Null when no light has.
+  function undoOf(results) {
+    const of = {};
+    (results || []).forEach((r) => {
+      if (r && r.command_id && r.state !== 'refused' && r.state !== 'failed') of[String(r.id)] = r.command_id;
+    });
+    return Object.keys(of).length ? of : null;
+  }
+  // A change the hub (or the connector) refused on every light it still speaks for: the hub's own words
+  // (``{ words, detail }``), shown as a refusal (neutral, no "Try again": trying again can't help).
+  // Null when anything else happened (not sent, not confirmed, partly done).
+  function refusalOf(results) {
+    const rows = live(results);
+    if (!rows.length || !rows.every((r) => r.state === 'refused')) return null;
+    const t = rows[0].text || {};
+    return { words: t.words || 'Not changed', detail: t.detail || '' };
+  }
   // Result toasts (UX), from the moment one appears: a one-line success 4 s; "Sent" with what to check
   // 8 s; "Not confirmed" / "Not sent" (and other failures) 10 s.
   const TOAST_MS = { ok: 4000, sent: 8000, warn: 10000, err: 10000 };
@@ -586,7 +606,7 @@
     el.hidden = false;
     if (s.held) { T.clear(s.id); s.id = null; s.left = ms; } else s.arm(ms);
   }
-  const api = { PILL, PILL_MS, TOAST_MS, showToast, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, stayOffPassed, isStale, CONFIRMED_BY, PAUSED_LINE, applyHeld, HELD_LAG, tryFailToast, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
+  const api = { PILL, PILL_MS, TOAST_MS, showToast, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, stayOffPassed, isStale, CONFIRMED_BY, PAUSED_LINE, applyHeld, HELD_LAG, tryFailToast, undoOf, refusalOf, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
     dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;

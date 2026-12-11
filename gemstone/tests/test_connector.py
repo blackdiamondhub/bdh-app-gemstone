@@ -136,6 +136,7 @@ class ConnectorCase(Fresh, TestCase):
         res = self.hub._op_command({"key": key, "control": control, "value": value, "ticket": t,
                                     "vid": getattr(t, "vid", ""), "correlation_id": correlation_id,
                                     "reasons": getattr(ap, "REASONS_LEVEL", 1)})
+        self.last_id = res.get("command_id")  # the hub's command id (what the page undoes a try by)
         if not res.get("command_id"):
             return res.get("state"), res.get("reason")
         out = self.hub.status(res["command_id"])
@@ -223,18 +224,23 @@ class ExecuteTests(ConnectorCase):
         self.assertEqual(self.fake.events_raw["schedule"]["offTime"], "22:00")
         self.assertEqual(len(self.vendor.writes), 1)
 
-    def test_undo_is_by_the_correlation_id_of_the_try(self):
+    def test_undo_is_by_the_hub_command_id_of_the_try(self):
+        """The page undoes a try by the command id the hub answered for it, never by a correlation id (the
+        real hub rewrites a page's correlation id: ``test_hub_seam`` runs this through it)."""
         h = self.keys["house"]
         state, reason = self.send(h, "gemstone_preview", {"spec": {"colors": ["#ff0000"], "animation": "chase", "name": "Mine"},
                                                                   "start": True},
                                   correlation_id="try-1")
         self.assertIn(state, ("dispatched", "observed", "confirmed"), reason)
+        tried = self.last_id
+        self.assertTrue(tried)
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Mine")
-        self.assertEqual(self.send(h, "gemstone_undo", {"of": "other"}), ("refused", "invalid_value"))
-        state, _ = self.send(h, "gemstone_undo", {"of": "try-1"})
+        self.assertEqual(self.send(h, "gemstone_undo", {"of": "try-1"}), ("refused", "invalid_value"))
+        self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Mine")  # a refused undo changes nothing
+        state, _ = self.send(h, "gemstone_undo", {"of": tried})
         self.assertIn(state, ("dispatched", "observed", "confirmed"))
         self.assertEqual(self.fake.states["house"]["pattern"]["name"], "Warm white")
-        self.assertEqual(self.send(h, "gemstone_undo", {"of": "try-1"}), ("refused", "invalid_value"))  # once
+        self.assertEqual(self.send(h, "gemstone_undo", {"of": tried}), ("refused", "invalid_value"))  # once
 
     def test_a_changed_account_is_refused_without_a_write(self):
         self.broker.settings[("gemstone", "gemstone_email")] = "someone-else@example.com"

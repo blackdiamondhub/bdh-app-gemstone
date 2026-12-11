@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0b6
+
+- Back after "Show on house" works again. The page asked to undo its try by its own id, but the
+  hub gives each command its own id and never passes the page's on, so the lights refused the undo
+  ("Not changed") and the design stayed on. The page now undoes each light by the id the hub
+  answered for its try. A test now runs Show on house and Back through the real hub.
+- When Back is refused or not sent, "On house" and Now playing stay on the design that is still
+  on the lights, instead of jumping back to the earlier pattern.
+- A refused Back now says so in the hub's words ("Not changed …", "Your design is still on the
+  lights."), in grey with no Try again, since trying again can't help.
+
 ## 0.3.0b5
 
 - "Show on house" works again. A new design went to Gemstone with an empty pattern reference,
