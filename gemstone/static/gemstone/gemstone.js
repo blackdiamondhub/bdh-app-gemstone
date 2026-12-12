@@ -1843,7 +1843,10 @@
       const list = t.ids.map(ctrlById).filter(Boolean);
       // What the lights show now (the try): kept to put back if the undo doesn't go.
       const shown = t.before.map(([c]) => [c, (liveCtrl(c.id) || c).state]);
-      t.before.forEach(([c, st]) => { (liveCtrl(c.id) || c).state = st; });
+      // Only a light read as the start went (freshBefore) is shown back: for any other the page's ``before``
+      // may not be what the connector puts back, so it stays as it is until the next reading.
+      const fresh = (id) => !!(t.fresh && t.fresh.has(String(id)));
+      t.before.forEach(([c, st]) => { if (fresh(c.id)) (liveCtrl(c.id) || c).state = st; });
       renderView();
       pending++;
       let undone = false, rows = [];
@@ -1856,6 +1859,10 @@
             applied = !!(e && e.unconfirmed);  // refused or failed outright: nothing changed
             if (e && e.unconfirmed) t.undo = Core.undoOf(e.results);
           });
+        }
+        if (!applied) {  // the start never went: nothing changed, every light shows what it did before
+          t.before.forEach(([c, st]) => { (liveCtrl(c.id) || c).state = st; });
+          renderView();
         }
         if (C.liveP) await C.liveP.catch(() => {});
         let r = null;
@@ -1896,11 +1903,14 @@
       backOk.forEach((row) => {
         const b = t.before.find(([c]) => String(c.id) === String(row.id));
         if (!b) return;
+        // Not read as the start went (freshBefore): what went back is unknown here, so the light stays as it
+        // is (no older hold speaks for it) and the next reading decides.
+        if (!fresh(row.id)) { delete HELD[String(row.id)]; return; }
         const st = b[1] || {};
         (liveCtrl(row.id) || b[0]).state = st;
-        // Held only when the page read the light as the start went (freshBefore): then what it shows is what
-        // the connector put back. Observed: a reading already showed it back, so no hold (as a play: sendWant).
-        if (row.confirmed && t.fresh && t.fresh.has(String(row.id))) HELD[String(row.id)] = { on: !!st.on, pattern: st.on ? st.pattern || null : null, at: row.at };
+        // Held: what the page read as the start went is what the connector put back. Observed: a reading
+        // already showed it back, so no hold (as a play: sendWant).
+        if (row.confirmed) HELD[String(row.id)] = { on: !!st.on, pattern: st.on ? st.pattern || null : null, at: row.at };
         else delete HELD[String(row.id)];
       });
       if (backOk.length) renderView();

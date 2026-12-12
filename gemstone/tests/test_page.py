@@ -65,6 +65,7 @@ class TonightPageTests(ConnectorCase):
         self.held = []
         self.park_state = False  # True: /api/state/ requests wait in ``parked`` until unpark()
         self.parked = []
+        self.fail_state = False  # True: /api/state/ answers 503 (no reading)
         from playwright.sync_api import sync_playwright
         self.pw = sync_playwright().start()
         self.addCleanup(self.pw.stop)
@@ -94,6 +95,8 @@ class TonightPageTests(ConnectorCase):
         if self.park_state and req.method == "GET" and u.path == reverse("gemstone_state"):
             self.parked.append(route)  # no /api/state/ answer until unpark()
             return None
+        if self.fail_state and req.method == "GET" and u.path == reverse("gemstone_state"):
+            return route.fulfill(status=503, body='{"error": "no reading"}', headers={"content-type": "application/json"})
         real_run = asyncio.run
 
         def run_off_loop(coro, **kw):  # the fake cloud's calls, off Playwright's running loop
@@ -795,12 +798,14 @@ class TonightPageTests(ConnectorCase):
                 self._rerender(page)
                 self.assertEqual(page.inner_text("#c-house-name"), before)
 
-    def _autosave_show_back(self, w, h, start, outside=None):
+    def _autosave_show_back(self, w, h, start, outside=None, stale=False):
         """Create at EVENING: a Solid edit (it auto-saves as "Untitled…"), Show on house, a reading while the
         try is on, then Back, confirmed. From the Show on, every reading still shows the try (Gemstone's cloud
         lagging). ``outside(fake_states)``: the lights change after the page's last reading and before the Show
-        (the page hasn't read it). Checks "On house" after Back is confirmed and before any further /api/state/
-        answer, then after it. Returns (page, "On house" before the Show, the try's name, what went back)."""
+        (the page hasn't read it). ``stale``: the page's reading as the Show goes fails, so what Back puts back
+        is unknown to the page. Checks "On house" after Back is confirmed and before any further /api/state/
+        answer (what went back; with ``stale``, still the try), then after it. Returns (page, "On house" before
+        the Show, the try's name, what went back)."""
         self.fake.states.clear()
         self.fake.states.update(json.loads(json.dumps(start)))
         cloud.forget()
@@ -818,9 +823,14 @@ class TonightPageTests(ConnectorCase):
             outside(self.fake.states)
             cloud.forget()
             self.assertEqual(page.inner_text("#c-house-name"), shown)  # the page hasn't read it
+        self.fail_state = stale
+        p0 = len(self.posts)
         page.click("#c-show")
         page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
         page.wait_for_timeout(1500)
+        self.fail_state = False
+        if stale:
+            self.assertEqual(self.posts[p0:].count("gemstone_preview"), 2, self.posts)  # the try went without it
         tried = self.fake.states["house"]["pattern"]["name"]
         self.assertNotEqual(tried, shown)
         # A reading while the try is on (it replaces the page's controllers); from now on every reading shows it.
@@ -851,8 +861,8 @@ class TonightPageTests(ConnectorCase):
         page.wait_for_timeout(400)
         put_back = self.fake.states["house"]["pattern"]["name"]
         self.assertNotEqual(put_back, tried)  # the lights went back
-        # Confirmed, and no reading answered since: "On house" already says what went back.
-        self.assertEqual(page.inner_text("#c-house-name"), put_back, f"parked={len(self.parked)}")
+        # Confirmed, and no reading answered since: "On house" already says what went back (unknown if stale).
+        self.assertEqual(page.inner_text("#c-house-name"), tried if stale else put_back, f"parked={len(self.parked)}")
         gets = self.state_gets
         self.unpark()  # the page's reading 2 s after Back (if it asked yet): newer than the undo, still the try
         self.pump_until(page, lambda: self.state_gets > gets)
@@ -910,6 +920,33 @@ class TonightPageTests(ConnectorCase):
                 self.assertNotIn(tried, now)
                 self.shot(page, "back-held-outside")
                 self.rewrite_state = None
+
+    def test_a_confirmed_back_leaves_a_light_the_page_didn_t_read_as_the_try_went_until_a_reading(self):
+        """Reviewer on 56af79b: a light not read as the try went (the reading failed, or a hold kept it out) was
+        still shown back from the page's older ``before`` (Warm white) while the connector put back Candy cane.
+        Such a light stays on the try, before Back's answer and after it, until a reading says what it shows."""
+        from .tests import pat
+        start = json.loads(json.dumps(self.fake.states))
+
+        def outside(states):
+            states["house"]["pattern"] = pat("p-lib", "Candy cane")
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                page, shown, tried, put_back = self._autosave_show_back(w, h, start, outside, stale=True)
+                self.assertEqual((shown, put_back), ("Warm white", "Candy cane"))
+                self.assertEqual(page.inner_text("#c-house-name"), tried)  # the lagging reading: still the try
+                page.evaluate("() => { location.hash = '#tonight'; }")
+                page.wait_for_selector("#t-name", state="visible")
+                now = page.inner_text("#t-name") + " | " + page.inner_text("#t-sub")
+                self.assertIn(tried + " on House", now)  # both lights still on the try: "Untitled on House · …"
+                self.assertNotIn("Warm white", now)
+                self.assertNotIn("Candy cane", now)
+                # The cloud catches up: the reading decides.
+                self.rewrite_state = None
+                self._rerender(page)
+                self.assertEqual(page.inner_text("#t-name"), "Candy cane")
+                self.shot(page, "back-unread")
+
     # -- r3 HIGH: leaving Create before the preview answers claims nothing until a restore does -------
 
     def _try_held(self, hold):
