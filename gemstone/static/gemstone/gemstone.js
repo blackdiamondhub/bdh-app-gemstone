@@ -1763,6 +1763,26 @@
       HELD[String(c.id)] = { on: !!st.on, pattern: st.on ? st.pattern || null : null, at };
     });
   }
+  // The controller as the page has it now: a reading replaces S.controllers, so a light kept from before it
+  // (a try's ``before``) is an old object; write to the current one.
+  const liveCtrl = (id) => ctrls().find((c) => String(c.id) === String(id));
+  // What each light shows as a try's start goes out, read just before it: the connector keeps what Back puts
+  // back from the same reading (its state cache), so only a light read here is held after a confirmed Back
+  // (endTry). A light the page holds (a confirmed change the cloud hasn't shown yet), or no reading: no hold,
+  // the next reading decides.
+  async function freshBefore(t) {
+    t.fresh = new Set();
+    try {
+      const s = await api(url('state'));
+      (s.controllers || []).forEach((n) => {
+        const id = String(n.id), b = t.before.find(([c]) => String(c.id) === id);
+        if (!b || HELD[id] || !n.state) return;
+        b[1] = n.state;
+        t.fresh.add(id);
+      });
+    } catch (e) { /* no reading */ }
+    if (t.ended) throw new Error('ended before the start went');  // Back first: nothing sent, nothing to undo
+  }
   async function startTry() {
     // Only connected lights are tried on; a light the hub can't change is left as it is.
     const list = selCtrls(), ids = list.map((c) => c.id);
@@ -1779,7 +1799,7 @@
     // The start keeps what each controller was doing; Back undoes it by the hub's command id of the start
     // on each light (Core.undoOf). endTry waits on ``t.started``: leaving before it answers still undoes
     // it, once there is something to undo.
-    t.started = cmd(ids, 'gemstone_preview', { spec: spec(), start: true }).then((r) => { t.undo = Core.undoOf(r.results); });
+    t.started = freshBefore(t).then(() => cmd(ids, 'gemstone_preview', { spec: spec(), start: true })).then((r) => { t.undo = Core.undoOf(r.results); });
     try {
       await t.started;
     } catch (e) {
@@ -1787,7 +1807,7 @@
         if (T === t) {
           T = null;
           clearTimeout(t.timer);
-          t.before.forEach(([c, st]) => { c.state = st; });
+          t.before.forEach(([c, st]) => { (liveCtrl(c.id) || c).state = st; });
           if (e && e.unconfirmed) holdBefore(t);
           renderView();
         }
@@ -1822,8 +1842,11 @@
     if (revert) {
       const list = t.ids.map(ctrlById).filter(Boolean);
       // What the lights show now (the try): kept to put back if the undo doesn't go.
-      const shown = t.before.map(([c]) => [c, c.state]);
-      t.before.forEach(([c, st]) => { c.state = st; });
+      const shown = t.before.map(([c]) => [c, (liveCtrl(c.id) || c).state]);
+      // Only a light read as the start went (freshBefore) is shown back: for any other the page's ``before``
+      // may not be what the connector puts back, so it stays as it is until the next reading.
+      const fresh = (id) => !!(t.fresh && t.fresh.has(String(id)));
+      t.before.forEach(([c, st]) => { if (fresh(c.id)) (liveCtrl(c.id) || c).state = st; });
       renderView();
       pending++;
       let undone = false, rows = [];
@@ -1837,6 +1860,10 @@
             if (e && e.unconfirmed) t.undo = Core.undoOf(e.results);
           });
         }
+        if (!applied) {  // the start never went: nothing changed, every light shows what it did before
+          t.before.forEach(([c, st]) => { (liveCtrl(c.id) || c).state = st; });
+          renderView();
+        }
         if (C.liveP) await C.liveP.catch(() => {});
         let r = null;
         if (t.undo) {
@@ -1845,6 +1872,7 @@
           r = await cmd(t.ids.filter((id) => of[String(id)]), 'gemstone_undo', (cid) => ({ of: of[cid] }));
           rows = r.results || [];
         } else if (applied && !t.prevOn && list.length) r = await cmd(t.ids, 'power', false);
+        if (r) rows = r.results || [];
         if (r) outcome = r.level === 'ok' ? 'back' : r.level === 'sent' ? 'sent'
           : r.level === 'superseded' ? null : 'not_sent';  // replaced by a newer change: say nothing
       } catch (e) {
@@ -1861,11 +1889,31 @@
       if (notUndone.size) {
         shown.forEach(([c, st]) => {
           if (!notUndone.has(String(c.id))) return;
-          c.state = st;
+          (liveCtrl(c.id) || c).state = st;
           delete HELD[String(c.id)];
         });
         renderView();
       }
+      // A light whose Back Gemstone confirmed (or that was seen put back) shows what it went back to at
+      // once, and keeps it while Gemstone's cloud still reports the try (it reports a change seconds late,
+      // and the page reads again 2 s after Back): held like a confirmed play (GemstoneCore.applyHeld).
+      // Live MI 12-11 (0.3.0b6): "On house" and Now playing said the auto-saved try ("Untitled (1)") for
+      // ~40 s after a confirmed Back, while the lights were already back on the earlier pattern.
+      const backOk = rows.filter((row) => row && row.ok);
+      backOk.forEach((row) => {
+        const b = t.before.find(([c]) => String(c.id) === String(row.id));
+        if (!b) return;
+        // Not read as the start went (freshBefore): what went back is unknown here, so the light stays as it
+        // is (no older hold speaks for it) and the next reading decides.
+        if (!fresh(row.id)) { delete HELD[String(row.id)]; return; }
+        const st = b[1] || {};
+        (liveCtrl(row.id) || b[0]).state = st;
+        // Held: what the page read as the start went is what the connector put back. Observed: a reading
+        // already showed it back, so no hold (as a play: sendWant).
+        if (row.confirmed) HELD[String(row.id)] = { on: !!st.on, pattern: st.on ? st.pattern || null : null, at: row.at };
+        else delete HELD[String(row.id)];
+      });
+      if (backOk.length) renderView();
       // Some lights put back and the rest refused (none simply not sent): a refusal naming the lights
       // that still show the design, never "Not sent / Try again" (trying again can't help).
       const refusedIds = undone && outcome !== 'unconfirmed' ? Core.refusedOnly(rows) : null;
