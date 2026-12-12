@@ -10,8 +10,11 @@
   on the lights, instead of jumping back to the earlier pattern. Only the lights whose undo
   definitely didn't go keep the design; a light whose undo went keeps its undo result.
 - A refused Back now says "Lights not put back · Your design is still on the lights." in grey,
-  with no Try again, since trying again can't help. The hub's reason goes to the log.
-- The Autopilot card no longer says "Off for the night" (or "Comes on at …") while a light is on.
+  with no Try again, since trying again can't help. The hub's reason goes to the log. When some
+  lights went back and the rest were refused, it names them: "Hot Tub not put back · Your design
+  is still on Hot Tub." Red "Not sent · Try again." is only for a light that really wasn't sent.
+- The schedule card no longer says "Off for the night" (or "Comes on at …") while a light is on:
+  "On now · Schedule is done for tonight" / "On now · Schedule starts at 4:15 PM".
 - The real-hub undo test now fails, rather than skips, in the hub job when the hub's test helper
   is missing.
 

@@ -573,7 +573,7 @@ class TonightPageTests(ConnectorCase):
         return page.evaluate(TOAST), page.evaluate("() => document.getElementById('gs-toast').className")
 
     def test_a_partial_undo_says_not_sent_never_the_house_is_back(self):
-        text, cls = self._undo_with_tub({"state": "refused", "reason": "busy", "final": True})
+        text, cls = self._undo_with_tub({"state": "failed", "reason": "busy", "final": True})
         self.assertNotIn("back to", text)
         self.assertTrue(text.endswith("Not sentTry again."), text)  # head, then its second line
         self.assertEqual(cls, "g-toast err")
@@ -589,7 +589,7 @@ class TonightPageTests(ConnectorCase):
     # -- UX r3: a saved design says so after the failure word, as "Your design is saved." ------------
 
     def test_a_failed_undo_of_a_saved_design_says_your_design_is_saved_after_not_sent(self):
-        text, cls = self._undo_with_tub({"state": "refused", "reason": "busy", "final": True}, edit=True)
+        text, cls = self._undo_with_tub({"state": "failed", "reason": "busy", "final": True}, edit=True)
         self.assertTrue(text.endswith("Not sentYour design is saved. Try again."), text)
         self.assertNotIn("was saved", text)
         self.assertEqual(cls, "g-toast err")
@@ -621,7 +621,7 @@ class TonightPageTests(ConnectorCase):
                 return self.sent_final(j)
             return j
 
-        page = self.open()
+        page = self.open(390, 844, at=EVENING)
         page.evaluate("() => { location.hash = '#create'; }")
         page.wait_for_selector("#c-show", state="visible")
         before = self.fake.states["house"]["pattern"]["name"]
@@ -637,6 +637,14 @@ class TonightPageTests(ConnectorCase):
         page.click("#c-revert")
         self.pump_until(page, lambda: self.posts.count("gemstone_undo") == 2)
         self.wait(page, "() => !document.getElementById('gs-toast').hidden")
+        # Lead/UX (b6): only refusals failed, so a refusal naming the refused light, grey, no Try again.
+        t = page.evaluate("() => { const t = document.getElementById('gs-toast');"
+                          " return { cls: t.className, text: document.getElementById('gs-toast-text').textContent,"
+                          " act: document.getElementById('gs-toast-act').hidden }; }")
+        self.assertEqual(t["text"], "Hot Tub not put backYour design is still on Hot Tub.", t)
+        self.assertEqual(t["cls"], "g-toast sent", t)
+        self.assertTrue(t["act"], "no Try again button")
+        self.shot(page, "undo-mixed")
         page.evaluate("() => { location.hash = '#tonight'; }")
         page.wait_for_selector("#t-sub", state="visible")
 
@@ -653,11 +661,22 @@ class TonightPageTests(ConnectorCase):
     def test_after_the_off_time_the_schedule_card_never_says_off_while_a_light_is_on(self):
         """After Autopilot's off time (9 PM here) with a light on (turned on by hand, or an off that didn't
         take), the card says the lights are on; with every light off it still says "Off for the night"."""
+        from gemstone.connector import reads
+        real = reads.schedule  # the test site has no sunset: tonight's on time is 4:15 PM
+        self.enterContext(mock.patch.object(reads, "schedule", lambda *a, **k: dict(real(*a, **k), on_at="16:15")))
         late = EVENING.replace(hour=22, minute=0)
-        page = self.open(at=late)
-        page.wait_for_selector("#t-sched-b", state="visible")
-        self.assertIn("9", page.inner_text("#t-sched"))  # the off time is 9 PM: the card is past it
-        self.assertEqual(page.inner_text("#t-sched-b"), "On now \u00b7 Autopilot is done for tonight")
+        early = EVENING.replace(hour=14, minute=0)
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                page = self.open(w, h, at=late)
+                page.wait_for_selector("#t-sched-b", state="visible")
+                self.assertIn("9", page.inner_text("#t-sched"))  # the off time is 9 PM: the card is past it
+                self.assertEqual(page.inner_text("#t-sched-b"), "On now \u00b7 Schedule is done for tonight")
+                self.shot(page, "sched-lit-done")
+                page = self.open(w, h, at=early)  # before the on time, with the lights on
+                page.wait_for_selector("#t-sched-b", state="visible")
+                self.assertEqual(page.inner_text("#t-sched-b"), "On now \u00b7 Schedule starts at 4:15 PM")
+                self.shot(page, "sched-lit-starts")
         for cid in ("house", "tub"):
             self.fake.states[cid]["onState"] = False
         cloud.forget()
@@ -666,6 +685,9 @@ class TonightPageTests(ConnectorCase):
         page = self.open(at=late)
         page.wait_for_selector("#t-sched-b", state="visible")
         self.assertEqual(page.inner_text("#t-sched-b"), "Off for the night")
+        page = self.open(at=early)
+        page.wait_for_selector("#t-sched-b", state="visible")
+        self.assertEqual(page.inner_text("#t-sched-b"), "Comes on at 4:15 PM")
 
     # -- live MI 12-11 (0.3.0b5): Back after "Show on house" was refused invalid_value ---------------------
 

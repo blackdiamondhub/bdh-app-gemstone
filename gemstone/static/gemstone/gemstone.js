@@ -1024,8 +1024,8 @@
     const lit = ctrls().some((c) => c.connected && c.state && c.state.on);
     let sub;
     if (!sc.autopilot) sub = 'Autopilot is off';
-    else if (off && now >= off) sub = lit ? 'On now \u00b7 Autopilot is done for tonight' : 'Off for the night';
-    else if (on && now < on && hhmm(now) >= NIGHT_ENDS) sub = lit ? 'On now \u00b7 Autopilot starts at ' + fmtTime(on) : 'Comes on at ' + fmtTime(on);
+    else if (off && now >= off) sub = lit ? 'On now \u00b7 Schedule is done for tonight' : 'Off for the night';
+    else if (on && now < on && hhmm(now) >= NIGHT_ENDS) sub = lit ? 'On now \u00b7 Schedule starts at ' + fmtTime(on) : 'Comes on at ' + fmtTime(on);
     else if (off) sub = 'On · off in ' + leftTxt(off - now);
     else sub = 'On';
     $('t-sched-b').textContent = sub;
@@ -1818,6 +1818,7 @@
     // restore always says so: not sent (red) or not confirmed (amber). A start that never applied changed
     // nothing, so nothing is sent and nothing is said about the house.
     let outcome = null, refusal = null;
+    let refusedOn = null;  // the lights a mixed Back's refusal names
     if (revert) {
       const list = t.ids.map(ctrlById).filter(Boolean);
       // What the lights show now (the try): kept to put back if the undo doesn't go.
@@ -1865,6 +1866,15 @@
         });
         renderView();
       }
+      // Some lights put back and the rest refused (none simply not sent): a refusal naming the lights
+      // that still show the design, never "Not sent / Try again" (trying again can't help).
+      const refusedIds = undone && outcome !== 'unconfirmed' ? Core.refusedOnly(rows) : null;
+      if (refusedIds && refusedIds.length < rows.length) {
+        outcome = 'refused';
+        refusedOn = Core.andList(refusedIds.map((id) => (ctrlById(id) || {}).name || 'a light'));
+        const r0 = rows.find((r) => r && r.state === 'refused') || {};
+        refusal = refusal || { words: (r0.text && r0.text.words) || 'Not changed', detail: (r0.text && r0.text.detail) || '' };
+      }
     } else renderView();
     const isSaved = !!(C.dirty || C.id);
     const saved = isSaved ? 'Your design was saved. ' : '';
@@ -1874,7 +1884,7 @@
       // Refused: grey ⓘ, for everyone, and no "Try again" (trying again can't help). The hub's own
       // refusal words are for the log, not the toast (UX).
       if (window.console) console.info('Gemstone: Back refused:', refusal.words, refusal.detail || '');
-      toast([{ b: 'Lights not put back' }, { line: after('Your design is still on the lights.') }], 'sent');
+      toast([{ b: (refusedOn || 'Lights') + ' not put back' }, { line: after('Your design is still on ' + (refusedOn || 'the lights') + '.') }], 'sent');
     } else if (outcome === 'not_sent') {
       toast([{ b: 'Not sent' }, { line: after('Try again.') }], true);
     } else if (outcome === 'unconfirmed') {

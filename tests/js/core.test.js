@@ -513,4 +513,16 @@ test('notUndone: only a light whose undo definitely didn\u2019t go goes back to 
   assert.deepEqual(core.notUndone(rows), ['tub', 'gate', 'dock']);
   assert.deepEqual(core.notUndone([]), []);
   assert.deepEqual(core.notUndone(undefined), []);
+});test('refusedOnly: a Back whose failed lights were all refused is a refusal; any real not-sent is not', () => {
+  const sent = { id: 'house', state: 'dispatched', final: true, sent: true };
+  const ok = { id: 'shed', state: 'confirmed', ok: true };
+  const refused = { id: 'tub', state: 'refused', reason: 'invalid_value' };
+  assert.deepEqual(core.refusedOnly([sent, refused]), ['tub']);
+  assert.deepEqual(core.refusedOnly([ok, refused, { id: 'eave', state: 'refused' }]), ['tub', 'eave']);
+  assert.deepEqual(core.refusedOnly([refused]), ['tub']);
+  assert.equal(core.refusedOnly([sent, refused, { id: 'gate', state: 'failed', reason: 'busy' }]), null);
+  assert.equal(core.refusedOnly([sent, refused, { id: 'dock', code: 'error' }]), null);
+  assert.equal(core.refusedOnly([sent, ok]), null);
+  assert.deepEqual(core.refusedOnly([refused, { id: 'deck', state: 'failed', reason: 'superseded', superseded: true }]), ['tub']);
+  assert.equal(core.refusedOnly([]), null);
 });
