@@ -149,6 +149,7 @@ class FakeGemstone:
         self.max_inflight = 0
         self.delay = 0.0
         self.timers = {}
+        self.timer_bodies = []  # each timer create/update body, as pygemstone sends it
         self.pending = {}  # cid -> change the controller hasn't applied yet
         # deviceControl replies: a transaction id, as Gemstone's; "" is what pygemstone returns for a 200
         # without one (no ``data``/``txId``): sent, not acknowledged.
@@ -253,17 +254,32 @@ class FakeGemstone:
         await self._write(op, cid, tid)
         self.pending[cid] = change
 
+    @staticmethod
+    def cloud_timer_body(cid, hg, tid, name, td, pattern, enabled):
+        """The body pygemstone really sends (``GemstoneClient._timer_body``, the same static method), and the
+        cloud's pattern rules on its ``timerPatternData.pattern``: pygemstone always writes
+        ``referencePatternId`` there, so a design without one goes out as null (the check play/pattern
+        answered with 400 on live MI 12-11)."""
+        from pygemstone import GemstoneClient
+        body = GemstoneClient._timer_body(cid, hg, tid, name, td, pattern, enabled)
+        cloud_pattern_id(body["timerPatternData"]["pattern"]["id"])
+        cloud_pattern_body(body["timerPatternData"]["pattern"])
+        return body
+
     async def create_timer(self, cid, hg, *, name, on_time, off_time, pattern, enabled=True, timer_type="daily",
                            days_of_week=None, start_date=None, end_date=None, on_offset_minutes=None,
                            timer_id=None):
         td = TimerData(timer_type, on_time, off_time, days_of_week, start_date, end_date, on_offset_minutes)
         td.validate()
+        self.timer_bodies.append(self.cloud_timer_body(cid, hg, timer_id, name, td, pattern, enabled))
         t = Timer(id=timer_id, name=name, homegroup_id=hg, assignee_id=cid, enabled=enabled, timer_data=td,
                   pattern=pattern)
         await self._timer_write("create_timer", cid, timer_id, lambda: self.timers.__setitem__(t.id, t))
         return t
 
     async def update_timer(self, timer):
+        self.timer_bodies.append(self.cloud_timer_body(timer.assignee_id, timer.homegroup_id, timer.id, timer.name,
+                                                       timer.timer_data, timer.pattern, True))
         t = Timer(id=timer.id, name=timer.name, homegroup_id=timer.homegroup_id, assignee_id=timer.assignee_id,
                   enabled=True, timer_data=timer.timer_data, pattern=timer.pattern)
         await self._timer_write("update_timer", timer.assignee_id, timer.id,
@@ -1842,6 +1858,19 @@ class ScheduleTests(Fresh, TestCase):
         self.assertEqual((wife["on"], wife["on_offset"], wife["off"], wife["repeat"]), ("sunset", -30, "22:00", "daily"))
         self.assertEqual(wife["timers"], {"house": "t-house", "tub": "t-tub"})
         self.assertEqual(wife["design"]["name"], "1 on, 3 off Orange")
+
+    def test_a_schedule_on_a_saved_design_never_sends_a_null_reference(self):
+        """gemstone-schedule-null-ref: a saved design (p-ours) has no ``referencePatternId``; pygemstone
+        writes the key into every timer anyway, and the cloud refuses null (400). The fake builds the real
+        body (``GemstoneClient._timer_body``) and answers it as the cloud would, for create and update."""
+        self.as_admin()
+        self.assertIsNone(self.save(self.body()))
+        self.assertIsNone(self.save(self.body(id="t-house", repeat="daily", days=[], on="sunset",
+                                              on_offset=-30, off="23:00", name="Orange")))
+        sent = [b["timerPatternData"]["pattern"] for b in self.fake.timer_bodies]
+        self.assertEqual(len(sent), 4)  # two creates, two updates
+        for p in sent:
+            self.assertEqual((p["id"], p["referencePatternId"]), ("p-ours", "p-ours"))
 
     def test_create_on_two_lights_writes_one_at_a_time(self):
         self.as_admin()

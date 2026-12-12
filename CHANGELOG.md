@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- Stable, on bdh-sdk 0.67.0 (needs 0.67.0 or later). Everything from 0.3.0b1 to 0.3.0b7.
+- Schedules on a saved design are no longer refused. A design saved without a reference pattern
+  was written into Gemstone's timers with `referencePatternId: null`, which the cloud answers with
+  400 (as it did for Show on house in 0.3.0b4). Such a design now references itself, as a new
+  design does. The test cloud builds every timer body exactly as pygemstone sends it and refuses
+  what the real cloud refuses.
+
 ## 0.3.0b7
 
 - After Back, "On house" and Now playing show the pattern the lights went back to straight away.
