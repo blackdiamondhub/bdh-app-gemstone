@@ -784,6 +784,76 @@ class TonightPageTests(ConnectorCase):
                 self._rerender(page)
                 self.assertEqual(page.inner_text("#c-house-name"), before)
 
+    def test_a_confirmed_back_shows_what_went_back_at_once_while_the_cloud_still_shows_the_try(self):
+        """Live MI 12-11 (0.3.0b6): a Solid edit (auto-saved as "Untitled (1)"), Show on house, then Back, Gemstone
+        confirmed in 0.9 s. "On house" and Now playing then said "Untitled (1)" for ~40 s while the lights were
+        back on Eric: the page's reading 2 s after Back was newer than the undo, but Gemstone's cloud still
+        reported the try, and nothing held the confirmed Back. Every reading here after Back still shows the
+        try (the cloud lagging); "On house" and Now playing show the pattern from before the try at once."""
+        start = json.loads(json.dumps(self.fake.states))
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                self.fake.states.clear()
+                self.fake.states.update(json.loads(json.dumps(start)))
+                cloud.forget()
+                self.rewrite_state = None
+                page = self.open(w, h, at=EVENING)
+                page.evaluate("() => { location.hash = '#create'; }")
+                page.wait_for_selector("#c-show", state="visible")
+                before = page.inner_text("#c-house-name")
+                self.assertEqual(before, start["house"]["pattern"]["name"])
+                page.click("#c-anims button:has-text('Solid')")  # an edit: the design auto-saves (1.5 s on)
+                self.wait(page, "() => /Saved|saved/.test(document.getElementById('c-saved').textContent)")
+                self.assertEqual(page.inner_text("#c-saved"), "✓ Saved", (self.errors, self.answers[-4:]))
+                self.assertTrue(page.inner_text("#c-title").startswith("Untitled"), page.inner_text("#c-title"))
+                page.click("#c-show")
+                page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
+                page.wait_for_timeout(1500)
+                tried = self.fake.states["house"]["pattern"]["name"]
+                self.assertNotEqual(tried, before)
+                # What a reading shows while the try is on: from now on every reading shows it (the cloud lags).
+                seen = {}
+
+                def capture(j):
+                    for c in j.get("controllers") or []:
+                        if c.get("state"):
+                            seen[str(c["id"])] = json.loads(json.dumps(c["state"]))
+                self.rewrite_state = capture
+                self._rerender(page)
+                self.assertEqual(((seen.get("house") or {}).get("pattern") or {}).get("name"), tried, seen)
+
+                def lag(j):
+                    for c in j.get("controllers") or []:
+                        st, was = c.get("state") or {}, seen.get(str(c["id"]))
+                        if was and st.get("read_at"):
+                            c["state"] = dict(was, read_at=st["read_at"])  # a fresh reading, the old answer
+                self.rewrite_state = lag
+                page.evaluate("() => { document.getElementById('gs-toast').hidden = true; }")
+                page.click("#c-revert")
+                self.pump_until(page, lambda: "gemstone_undo" in self.posts)
+                # The page reads again 2 s after Back: that reading (newer than the undo) still shows the try.
+                gets = self.state_gets
+                self.pump_until(page, lambda: self.state_gets > gets)
+                page.wait_for_timeout(600)
+                self.assertEqual(self.fake.states["house"]["pattern"]["name"], before)  # the lights went back
+                self.assertEqual(page.inner_text("#c-house-name"), before)
+                self._rerender(page)  # and the next one
+                self.assertEqual(page.inner_text("#c-house-name"), before)
+                self.shot(page, "back-held")
+                page.evaluate("() => { location.hash = '#tonight'; }")
+                page.wait_for_selector("#t-name", state="visible")
+                now = page.inner_text("#t-name") + " | " + page.inner_text("#t-sub")
+                self.assertEqual(page.inner_text("#t-name"), before, now)
+                self.assertNotIn(tried, now)
+                self._rerender(page)
+                self.assertEqual(page.inner_text("#t-name"), before)
+                self.shot(page, "back-held-tonight")
+                # The cloud catches up: a reading naming it agrees, and the page goes on with readings.
+                self.rewrite_state = None
+                self._rerender(page)
+                self.assertEqual(page.inner_text("#t-name"), before)
+                self.rewrite_state = None
+
     # -- r3 HIGH: leaving Create before the preview answers claims nothing until a restore does -------
 
     def _try_held(self, hold):

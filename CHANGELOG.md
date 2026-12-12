@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0b7
+
+- After Back, "On house" and Now playing show the pattern the lights went back to straight away.
+  Gemstone's cloud still reports a change for some seconds after it lands, so the page's next
+  reading showed the try (named "Untitled (1)" when the design had auto-saved) for up to ~40 s.
+  A confirmed Back is now held like a confirmed play until a reading agrees (or 30 s pass).
+
 ## 0.3.0b6
 
 - Back after "Show on house" works again. The page asked to undo its try by its own id, but the

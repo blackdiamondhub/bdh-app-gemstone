@@ -28,7 +28,7 @@ from .tests import Fresh
 HUB = importlib.util.find_spec("appliances") is not None and \
     importlib.util.find_spec("appliances.tests.h2_seam") is not None
 DIGEST = "ghcr.io/blackdiamondhub/gemstone@sha256:" + "a" * 64
-VERSION = "0.3.0b6"
+VERSION = "0.3.0b7"
 PAGE_CORRELATION = "gs1vw4aguydx3g1pmekat"  # the page's own id for the try, as MI's net.json shows it
 
 
