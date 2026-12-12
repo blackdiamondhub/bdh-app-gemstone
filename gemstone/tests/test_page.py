@@ -8,6 +8,7 @@ installed (the browser test image); skipped otherwise.
 """
 
 import asyncio
+import copy
 import json
 import mimetypes
 import os
@@ -458,13 +459,24 @@ class TonightPageTests(ConnectorCase):
                 self.shot(page, "preview-unknown")
 
     def test_an_older_hubs_final_sent_is_neutral_and_never_moves_the_hero(self):
+        """r2 nit (before stable): a final Sent for a different pattern leaves the hero as it was, at both
+        widths. Only a later reading of the lights may move it (test_a_later_reading_replaces_...)."""
         self.rewrite = self.sent_final
-        page = self.open()
-        before = page.inner_text("#t-name")
-        self.play_first(page)
-        r = self.final_pill(page)
-        self.assertEqual(r, {"tone": "t-res sent", "pill": "Sent", "line": "Check the lights to be sure."})
-        self.assertEqual(page.inner_text("#t-name"), before)
+        start = copy.deepcopy(self.fake.states)
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                # Each width from the same lights: the first width's play reached the fake cloud.
+                self.fake.states = copy.deepcopy(start)
+                cloud.forget()
+                page = self.open(w, h, at=EVENING)
+                before = page.inner_text("#t-name")
+                played = self.play_first(page)
+                self.assertNotEqual(played, before, "the test must play a different pattern")
+                r = self.final_pill(page)
+                self.assertEqual(r, {"tone": "t-res sent", "pill": "Sent", "line": "Check the lights to be sure."})
+                page.wait_for_timeout(600)  # anything the answer would redraw has drawn
+                self.assertEqual(page.inner_text("#t-name"), before)
+                self.shot(page, "final-sent-other-pattern")
 
     @skipUnless(hasattr(FakeAppliances, "_readings"), "the SDK fake settles from plain readings from 0.67.0b2")
     def test_power_read_back_is_the_solid_observed_pill(self):

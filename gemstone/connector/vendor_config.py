@@ -7,6 +7,7 @@ Only ``write.py`` calls these, for an admin's hub command.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import uuid
 
@@ -114,10 +115,19 @@ def _settled(hg: str, tid: str, predicate=None):
 # skip a write a retry already made; the wait after it is a read.
 
 
+def _timer_pattern(pattern):
+    """The pattern as a timer write sends it. pygemstone always puts ``referencePatternId`` in a timer's
+    pattern, so a saved design without one would go out as null, which the cloud refuses (400, as
+    play/pattern did on live MI 12-11). Such a pattern references itself, as a new design does."""
+    if pattern is None or pattern.reference_pattern_id:
+        return pattern
+    return dataclasses.replace(pattern, reference_pattern_id=pattern.id)
+
+
 def _create(hg: str, cid: str, tid: str, s: dict, td) -> None:
     async def go(client):
         await client.create_timer(cid, hg, name=s["name"], on_time=td.on_time, off_time=td.off_time,
-                                  pattern=s["pattern"], timer_type=td.timer_type,
+                                  pattern=_timer_pattern(s["pattern"]), timer_type=td.timer_type,
                                   days_of_week=td.days_of_week, start_date=td.start_date,
                                   end_date=td.end_date, on_offset_minutes=td.on_offset_minutes,
                                   timer_id=tid)
@@ -140,7 +150,7 @@ def _update(hg: str, cid: str, timer, s: dict, td) -> None:
         # Sent enabled: the cloud re-enables on every update anyway, and
         # pygemstone's own disable-after-update would be a second, unwaited write.
         await client.update_timer(Timer(id=timer.id, name=s["name"], homegroup_id=hg, assignee_id=cid,
-                                        enabled=True, timer_data=td, pattern=s["pattern"]))
+                                        enabled=True, timer_data=td, pattern=_timer_pattern(s["pattern"])))
         await _settled(hg, timer.id, landed)(client)
         return True  # read back in its new state: the acknowledgment
     with core.controller_lock(cid):
