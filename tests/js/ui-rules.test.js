@@ -141,7 +141,7 @@ test('Create has no lights switch; edits only go live during a try', () => {
 test('a try is undone by its own hub command, by the hub command id of its start, when it ends', () => {
   const s = body('startTry');
   assert.ok(/'gemstone_preview', \{ spec: spec\(\), start: true \}/.test(s));
-  assert.ok(/t\.started = cmd\(ids, 'gemstone_preview'[^\n]*\.then\(\(r\) => \{ t\.undo = Core\.undoOf\(r\.results\); \}\)/.test(s),
+  assert.ok(/t\.started = freshBefore\(t\)\.then\(\(\) => cmd\(ids, 'gemstone_preview'[^\n]*\.then\(\(r\) => \{ t\.undo = Core\.undoOf\(r\.results\); \}\)/.test(s),
     'each light\'s start command id (the hub\'s, never the page\'s correlation id) is the undo handle, kept on its own try');
   assert.ok(!/r\.correlation/.test(s), 'the hub rewrites a page correlation id: never undo by it (live MI 12-11)');
   const e = body('endTry');

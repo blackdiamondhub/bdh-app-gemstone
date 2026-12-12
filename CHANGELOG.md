@@ -6,6 +6,10 @@
   Gemstone's cloud still reports a change for some seconds after it lands, so the page's next
   reading showed the try (named "Untitled (1)" when the design had auto-saved) for up to ~40 s.
   A confirmed Back is now held like a confirmed play until a reading agrees (or 30 s pass).
+  The page reads the lights just before it sends the try (the same cached reading the connector
+  saves for Back) and holds only lights read then, so a change made outside since the page's last
+  reading is what shows. Back also updates the page's current light list, not a copy replaced by a
+  newer reading.
 
 ## 0.3.0b6
 
