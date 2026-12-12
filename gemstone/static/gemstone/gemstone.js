@@ -1019,10 +1019,13 @@
     const off = offAt(sc);
     schedLabel(onLabel(sc) + ' → ' + (off ? fmtTime(off) : '—'));
     const now = new Date(), on = sc.on_at ? atToday(sc.on_at) : null;
+    // The card never says the lights are off (or still to come on) while one is on: someone turned them on
+    // outside Autopilot's hours, or its off didn't take.
+    const lit = ctrls().some((c) => c.connected && c.state && c.state.on);
     let sub;
     if (!sc.autopilot) sub = 'Autopilot is off';
-    else if (off && now >= off) sub = 'Off for the night';
-    else if (on && now < on && hhmm(now) >= NIGHT_ENDS) sub = 'Comes on at ' + fmtTime(on);
+    else if (off && now >= off) sub = lit ? 'On now \u00b7 Schedule is done for tonight' : 'Off for the night';
+    else if (on && now < on && hhmm(now) >= NIGHT_ENDS) sub = lit ? 'On now \u00b7 Schedule starts at ' + fmtTime(on) : 'Comes on at ' + fmtTime(on);
     else if (off) sub = 'On · off in ' + leftTxt(off - now);
     else sub = 'On';
     $('t-sched-b').textContent = sub;
@@ -1773,9 +1776,10 @@
     renderView();
     pending++;
     const t = T;
-    // The start keeps what each controller was doing; Back undoes it by this correlation id. endTry
-    // waits on ``t.started``: leaving before it answers still undoes it, once there is something to undo.
-    t.started = cmd(ids, 'gemstone_preview', { spec: spec(), start: true }).then((r) => { t.undo = r.correlation; });
+    // The start keeps what each controller was doing; Back undoes it by the hub's command id of the start
+    // on each light (Core.undoOf). endTry waits on ``t.started``: leaving before it answers still undoes
+    // it, once there is something to undo.
+    t.started = cmd(ids, 'gemstone_preview', { spec: spec(), start: true }).then((r) => { t.undo = Core.undoOf(r.results); });
     try {
       await t.started;
     } catch (e) {
@@ -1813,12 +1817,16 @@
     // every targeted controller; only "Sent" back (Gemstone didn't say it applied): that toast. A failed
     // restore always says so: not sent (red) or not confirmed (amber). A start that never applied changed
     // nothing, so nothing is sent and nothing is said about the house.
-    let outcome = null;
+    let outcome = null, refusal = null;
+    let refusedOn = null;  // the lights a mixed Back's refusal names
     if (revert) {
       const list = t.ids.map(ctrlById).filter(Boolean);
+      // What the lights show now (the try): kept to put back if the undo doesn't go.
+      const shown = t.before.map(([c]) => [c, c.state]);
       t.before.forEach(([c, st]) => { c.state = st; });
       renderView();
       pending++;
+      let undone = false, rows = [];
       try {
         // Wait for the start (it carries the undo handle) and any live push still in flight: a restore
         // sent before they answer would be overtaken by the preview landing after it.
@@ -1826,23 +1834,58 @@
         if (t.started) {
           await t.started.catch((e) => {
             applied = !!(e && e.unconfirmed);  // refused or failed outright: nothing changed
-            if (e && e.unconfirmed && e.correlation) t.undo = e.correlation;
+            if (e && e.unconfirmed) t.undo = Core.undoOf(e.results);
           });
         }
         if (C.liveP) await C.liveP.catch(() => {});
         let r = null;
-        if (t.undo) r = await cmd(t.ids, 'gemstone_undo', { of: t.undo });
-        else if (applied && !t.prevOn && list.length) r = await cmd(t.ids, 'power', false);
+        if (t.undo) {
+          undone = true;
+          const of = t.undo;
+          r = await cmd(t.ids.filter((id) => of[String(id)]), 'gemstone_undo', (cid) => ({ of: of[cid] }));
+          rows = r.results || [];
+        } else if (applied && !t.prevOn && list.length) r = await cmd(t.ids, 'power', false);
         if (r) outcome = r.level === 'ok' ? 'back' : r.level === 'sent' ? 'sent'
           : r.level === 'superseded' ? null : 'not_sent';  // replaced by a newer change: say nothing
-      } catch (e) { outcome = e && e.unconfirmed ? 'unconfirmed' : 'not_sent'; }
+      } catch (e) {
+        rows = (e && e.results) || [];
+        refusal = e && !e.unconfirmed ? Core.refusalOf(e.results) : null;
+        outcome = e && e.unconfirmed ? 'unconfirmed' : refusal ? 'refused' : 'not_sent';
+      }
       finally { pending--; if (!pending) refreshSoon(2000); }
+      // An undo that didn't go (refused, or not sent) changed nothing on that light: "On house" and Now
+      // playing go back to what it still shows (the try), never the state before it, and no older
+      // confirmed change held for it speaks for it now. Per light: one whose undo was Sent or Confirmed
+      // keeps that result; a superseded one is the newer command's to decide (Core.notUndone).
+      const notUndone = undone ? new Set(Core.notUndone(rows)) : new Set();
+      if (notUndone.size) {
+        shown.forEach(([c, st]) => {
+          if (!notUndone.has(String(c.id))) return;
+          c.state = st;
+          delete HELD[String(c.id)];
+        });
+        renderView();
+      }
+      // Some lights put back and the rest refused (none simply not sent): a refusal naming the lights
+      // that still show the design, never "Not sent / Try again" (trying again can't help).
+      const refusedIds = undone && outcome !== 'unconfirmed' ? Core.refusedOnly(rows) : null;
+      if (refusedIds && refusedIds.length < rows.length) {
+        outcome = 'refused';
+        refusedOn = Core.andList(refusedIds.map((id) => (ctrlById(id) || {}).name || 'a light'));
+        const r0 = rows.find((r) => r && r.state === 'refused') || {};
+        refusal = refusal || { words: (r0.text && r0.text.words) || 'Not changed', detail: (r0.text && r0.text.detail) || '' };
+      }
     } else renderView();
     const isSaved = !!(C.dirty || C.id);
     const saved = isSaved ? 'Your design was saved. ' : '';
     // A failed restore: the failure word first, then "Your design is saved." when it is (UX).
     const after = (line) => (isSaved ? 'Your design is saved. ' : '') + line;
-    if (outcome === 'not_sent') {
+    if (outcome === 'refused') {
+      // Refused: grey ⓘ, for everyone, and no "Try again" (trying again can't help). The hub's own
+      // refusal words are for the log, not the toast (UX).
+      if (window.console) console.info('Gemstone: Back refused:', refusal.words, refusal.detail || '');
+      toast([{ b: (refusedOn || 'Lights') + ' not put back' }, { line: after('Your design is still on ' + (refusedOn || 'the lights') + '.') }], 'sent');
+    } else if (outcome === 'not_sent') {
       toast([{ b: 'Not sent' }, { line: after('Try again.') }], true);
     } else if (outcome === 'unconfirmed') {
       toast([{ b: 'Not confirmed' }, { line: after('The lights may not have changed. Check them, then try again.') }], 'warn');

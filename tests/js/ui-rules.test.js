@@ -138,13 +138,14 @@ test('Create has no lights switch; edits only go live during a try', () => {
   assert.ok(/if \(!T\) return/.test(body('pushLive')), 'pushLive must bail when the try has ended');
 });
 
-test('a try is undone by its own hub command, by correlation id, when it ends', () => {
+test('a try is undone by its own hub command, by the hub command id of its start, when it ends', () => {
   const s = body('startTry');
   assert.ok(/'gemstone_preview', \{ spec: spec\(\), start: true \}/.test(s));
-  assert.ok(/t\.started = cmd\(ids, 'gemstone_preview'[^\n]*\.then\(\(r\) => \{ t\.undo = r\.correlation; \}\)/.test(s),
-    'the start command\'s correlation id is the undo handle, kept on its own try');
+  assert.ok(/t\.started = cmd\(ids, 'gemstone_preview'[^\n]*\.then\(\(r\) => \{ t\.undo = Core\.undoOf\(r\.results\); \}\)/.test(s),
+    'each light\'s start command id (the hub\'s, never the page\'s correlation id) is the undo handle, kept on its own try');
+  assert.ok(!/r\.correlation/.test(s), 'the hub rewrites a page correlation id: never undo by it (live MI 12-11)');
   const e = body('endTry');
-  assert.ok(/cmd\(t\.ids, 'gemstone_undo', \{ of: t\.undo \}\)/.test(e));
+  assert.ok(/cmd\(t\.ids\.filter\(\(id\) => of\[String\(id\)\]\), 'gemstone_undo', \(cid\) => \(\{ of: of\[cid\] \}\)\)/.test(e));
   assert.ok(/applied && !t\.prevOn && list\.length\) r = await cmd\(t\.ids, 'power', false\)/.test(e),
     'nothing was on before: turn it back off (only once the start applied)');
 });
@@ -152,7 +153,7 @@ test('a try is undone by its own hub command, by correlation id, when it ends', 
 // A restore is claimed only from its reply: never by default, never before the start (or a live push) answers.
 test('endTry claims nothing until a reply, and waits for the start and any live push first', () => {
   const e = body('endTry');
-  assert.ok(/let outcome = null;/.test(e), 'the outcome starts unclaimed');
+  assert.ok(/let outcome = null, refusal = null;/.test(e), 'the outcome starts unclaimed');
   assert.ok(!/outcome = 'back'/.test(e), 'nothing sets "back" except a reply\'s ok level');
   assert.ok(/told && outcome === 'back'\)/.test(e), '"The house is back" only for a restore that came back ok');
   const started = e.indexOf('await t.started'), live = e.indexOf('await C.liveP'), undo = e.indexOf("'gemstone_undo'");

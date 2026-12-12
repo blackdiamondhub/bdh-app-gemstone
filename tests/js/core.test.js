@@ -469,3 +469,60 @@ test('tryFailToast: maybe sent is amber Not confirmed with no Try again; not sen
   assert.equal(bad.err, true);
   assert.equal(bad.retry, true);
 });
+test('undoOf: Back undoes each light by the hub command id of its start, never a correlation id', () => {
+  const of = core.undoOf([
+    { id: 'house', command_id: '28f22cb6-5e68-443d-bb49-0b40bd9e4dd6', state: 'confirmed', ok: true },
+    { id: 'tub', command_id: 'c2', state: 'timed_out', unconfirmed: true },   // may have applied: undo it
+    { id: 'shed', command_id: 'c3', state: 'refused' },                       // never went: nothing to undo
+    { id: 'eave', command_id: 'c4', state: 'failed' },
+    { id: 'porch', code: 'error', error: 'Not sent' },                         // no answer: no id
+  ]);
+  assert.deepEqual(of, { house: '28f22cb6-5e68-443d-bb49-0b40bd9e4dd6', tub: 'c2' });
+  assert.equal(core.undoOf([{ id: 'house', state: 'refused', command_id: 'x' }]), null);
+  assert.equal(core.undoOf([]), null);
+  assert.equal(core.undoOf(undefined), null);
+});
+
+test('refusalOf: every light refused is the hub refusal in its own words; anything else is not one', () => {
+  const words = { icon: 'info', words: 'Not changed: that value isn\u2019t allowed', tone: 'neutral', detail: '' };
+  assert.deepEqual(core.refusalOf([{ id: 'house', state: 'refused', reason: 'invalid_value', text: words }]),
+    { words: 'Not changed: that value isn\u2019t allowed', detail: '' });
+  assert.deepEqual(core.refusalOf([{ id: 'house', state: 'refused', reason: 'invalid_value' }]),
+    { words: 'Not changed', detail: '' });
+  // One light refused, one not sent at all: not a refusal (the red not-sent words speak).
+  assert.equal(core.refusalOf([{ id: 'house', state: 'refused', text: words }, { id: 'tub', code: 'error' }]), null);
+  assert.equal(core.refusalOf([{ id: 'house', state: 'refused', text: words }, { id: 'tub', state: 'confirmed', ok: true }]), null);
+  assert.equal(core.refusalOf([{ id: 'house', state: 'failed', reason: 'busy' }]), null);
+  assert.equal(core.refusalOf([]), null);
+  // A light a newer change replaced says nothing; the rest still speak.
+  assert.deepEqual(core.refusalOf([{ id: 'house', state: 'refused', text: words },
+    { id: 'tub', state: 'failed', reason: 'superseded', superseded: true }]).words, words.words);
+});
+test('notUndone: only a light whose undo definitely didn\u2019t go goes back to the try', () => {
+  // The rows Core.command gives: one per light.
+  const rows = [
+    { id: 'house', state: 'dispatched', final: true, sent: true },             // Sent: keeps its result
+    { id: 'tub', state: 'refused', reason: 'invalid_value' },                  // refused: still the try
+    { id: 'shed', state: 'confirmed', ok: true, confirmed: true },             // Confirmed: undone
+    { id: 'eave', state: 'observed', ok: true },
+    { id: 'porch', state: 'timed_out', unconfirmed: true },                    // maybe: not claimed either way
+    { id: 'deck', state: 'failed', reason: 'superseded', superseded: true },  // the newer command decides
+    { id: 'gate', state: 'failed', reason: 'busy' },                           // not sent
+    { id: 'dock', code: 'error', error: 'Not sent' },                          // never posted
+  ];
+  assert.deepEqual(core.notUndone(rows), ['tub', 'gate', 'dock']);
+  assert.deepEqual(core.notUndone([]), []);
+  assert.deepEqual(core.notUndone(undefined), []);
+});test('refusedOnly: a Back whose failed lights were all refused is a refusal; any real not-sent is not', () => {
+  const sent = { id: 'house', state: 'dispatched', final: true, sent: true };
+  const ok = { id: 'shed', state: 'confirmed', ok: true };
+  const refused = { id: 'tub', state: 'refused', reason: 'invalid_value' };
+  assert.deepEqual(core.refusedOnly([sent, refused]), ['tub']);
+  assert.deepEqual(core.refusedOnly([ok, refused, { id: 'eave', state: 'refused' }]), ['tub', 'eave']);
+  assert.deepEqual(core.refusedOnly([refused]), ['tub']);
+  assert.equal(core.refusedOnly([sent, refused, { id: 'gate', state: 'failed', reason: 'busy' }]), null);
+  assert.equal(core.refusedOnly([sent, refused, { id: 'dock', code: 'error' }]), null);
+  assert.equal(core.refusedOnly([sent, ok]), null);
+  assert.deepEqual(core.refusedOnly([refused, { id: 'deck', state: 'failed', reason: 'superseded', superseded: true }]), ['tub']);
+  assert.equal(core.refusedOnly([]), null);
+});

@@ -52,7 +52,9 @@ CONFIRMS = frozenset(name for name, c in contract.GEMSTONE_LIGHTS.controls.items
 #: SDK 0.67's ``Confirmed``; on 0.66 these stay ``Accepted`` (the hub there has no confirmed result).
 _CONFIRMED = getattr(ap, "Confirmed", None)
 
-#: Undo tokens by (controller id, correlation id), from a play or a "Show on house" start.
+#: Undo tokens by (controller id, the hub's command id of the play or "Show on house" start). The page
+#: undoes by that command id (``{"of": command_id}``, from the hub's answer to the start): never by a
+#: correlation id, which the hub rewrites (a page's own id becomes a UUID the page never sees).
 _undo: dict[tuple[str, str], str] = {}
 _undo_order: list[tuple[str, str]] = []
 _undo_lock = threading.Lock()
@@ -67,9 +69,9 @@ class _Refuse(Exception):
 
 
 def _keep_undo(cid, cmd, token):
-    if not token or not cmd.correlation_id:
+    if not token or not cmd.command_id:
         return
-    key = (cid, str(cmd.correlation_id))
+    key = (cid, str(cmd.command_id))
     with _undo_lock:
         _undo[key] = token
         _undo_order.append(key)
@@ -146,6 +148,7 @@ def _run(cid, cmd, admin):
     if control == "gemstone_undo":
         token = _take_undo(cid, _obj(value).get("of"))
         if token is None:
+            log.info("Undo on %s refused: nothing kept under command %s", cid, str(_obj(value).get("of"))[:64])
             raise _Refuse("invalid_value", "There's nothing to undo on these lights.")
         return apply.undo(token, admin=admin)
     if control == "gemstone_keep_on":

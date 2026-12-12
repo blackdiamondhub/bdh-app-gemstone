@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0b6
+
+- Back after "Show on house" works again. The page asked to undo its try by its own id, but the
+  hub gives each command its own id and never passes the page's on, so the lights refused the undo
+  ("Not changed") and the design stayed on. The page now undoes each light by the id the hub
+  answered for its try. A test now runs Show on house and Back through the real hub.
+- When Back is refused or not sent, "On house" and Now playing stay on the design that is still
+  on the lights, instead of jumping back to the earlier pattern. Only the lights whose undo
+  definitely didn't go keep the design; a light whose undo went keeps its undo result.
+- A refused Back now says "Lights not put back · Your design is still on the lights." in grey,
+  with no Try again, since trying again can't help. The hub's reason goes to the log. When some
+  lights went back and the rest were refused, it names them: "Hot Tub not put back · Your design
+  is still on Hot Tub." Red "Not sent · Try again." is only for a light that really wasn't sent.
+- The schedule card no longer says "Off for the night" (or "Comes on at …") while a light is on:
+  "On now · Schedule is done for tonight" / "On now · Schedule starts at 4:15 PM".
+- The real-hub undo test now fails, rather than skips, in the hub job when the hub's test helper
+  is missing.
+
 ## 0.3.0b5
 
 - "Show on house" works again. A new design went to Gemstone with an empty pattern reference,

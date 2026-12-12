@@ -547,6 +547,41 @@
     }
     return { parts: 'Couldn\u2019t reach the lights', err: true, retry: true };
   }
+  // What Back undoes a "Show on house" start by: the hub's command id of the start on each light
+  // (``{ cid: command_id }``, from ``command``'s results). Never the page's correlation id: the hub
+  // rewrites that, so the connector never sees it. A light whose start was refused or failed has
+  // nothing to undo. Null when no light has.
+  function undoOf(results) {
+    const of = {};
+    (results || []).forEach((r) => {
+      if (r && r.command_id && r.state !== 'refused' && r.state !== 'failed') of[String(r.id)] = r.command_id;
+    });
+    return Object.keys(of).length ? of : null;
+  }
+  // A change the hub (or the connector) refused on every light it still speaks for: the hub's own words
+  // (``{ words, detail }``), shown as a refusal (neutral, no "Try again": trying again can't help).
+  // Null when anything else happened (not sent, not confirmed, partly done).
+  function refusalOf(results) {
+    const rows = live(results);
+    if (!rows.length || !rows.every((r) => r.state === 'refused')) return null;
+    const t = rows[0].text || {};
+    return { words: t.words || 'Not changed', detail: t.detail || '' };
+  }
+  // The lights whose undo definitely didn't go: refused, or not sent (failed, or never posted). Their
+  // lights still show the try. A light whose undo was Sent, Confirmed, seen or maybe-changed (timed out)
+  // keeps that result; a superseded one lets the newer command decide. Ids, as strings.
+  function notUndone(results) {
+    return (results || []).filter((r) => r && !r.superseded && !r.ok && !r.sent && !r.unconfirmed
+      && (r.state === 'refused' || r.state === 'failed' || !r.state)).map((r) => String(r.id));
+  }
+  // The lights whose undo didn't go, when every one of them was refused (none simply not sent): a
+  // refusal, not "Not sent / Try again". Null when nothing failed or any failure was a real not-sent.
+  function refusedOnly(results) {
+    const ids = notUndone(results);
+    if (!ids.length) return null;
+    const rows = (results || []).filter((r) => r && ids.includes(String(r.id)));
+    return rows.length === ids.length && rows.every((r) => r.state === 'refused') ? ids : null;
+  }
   // Result toasts (UX), from the moment one appears: a one-line success 4 s; "Sent" with what to check
   // 8 s; "Not confirmed" / "Not sent" (and other failures) 10 s.
   const TOAST_MS = { ok: 4000, sent: 8000, warn: 10000, err: 10000 };
@@ -586,7 +621,7 @@
     el.hidden = false;
     if (s.held) { T.clear(s.id); s.id = null; s.left = ms; } else s.arm(ms);
   }
-  const api = { PILL, PILL_MS, TOAST_MS, showToast, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, stayOffPassed, isStale, CONFIRMED_BY, PAUSED_LINE, applyHeld, HELD_LAG, tryFailToast, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
+  const api = { PILL, PILL_MS, TOAST_MS, showToast, SENT_TEXT, NO_SCHED_ACK, checkLightsAt, stayOffPassed, isStale, CONFIRMED_BY, PAUSED_LINE, applyHeld, HELD_LAG, tryFailToast, undoOf, refusalOf, notUndone, refusedOnly, pendingPhase, progress, resultPill, resultPhase, resultFor, heroName, statusLine, seenWords, fitBox, offTimeOptions, nightMin, guestAfter, guestOk, heroHidden, GUEST_LAST, NIGHT_ENDS,
     mod, rnd, MODES, STILL, lengths, colAt, stripIndex, titleTidy, orderGroup, GROUP_PAGE, nextUntitled, nextCopyName, canRevert, sameDesign, sameColor, toDevice,
     dimOf, anchor, command, summarize, andList, waitNote, setupIdleLine, POLL_MS, lightLabel, chipClass };
   root.GemstoneCore = api;

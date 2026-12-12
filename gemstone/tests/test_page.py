@@ -34,6 +34,9 @@ PILL = "() => { const e = document.getElementById('t-res'); return e.hidden ? nu
        "{ tone: e.className, pill: e.querySelector('b').textContent, line: e.querySelector('span').textContent }; }"
 TOAST = "() => { const t = document.getElementById('gs-toast'); return t.hidden ? null : " \
         "document.getElementById('gs-toast-text').textContent; }"
+# A pinned evening (Mercer Island time), inside Autopilot's hours, for state shots that show the schedule card.
+EVENING = __import__("datetime").datetime(2026, 12, 10, 19, 30,
+                                          tzinfo=__import__("zoneinfo").ZoneInfo("America/Los_Angeles"))
 
 
 @tag("browser")
@@ -54,6 +57,7 @@ class TonightPageTests(ConnectorCase):
         self.rewrite_state = None  # ``fn(state_json)`` changes each /api/state/ answer in place
         self.state_gets = 0
         self.posts = []
+        self.bodies = []  # each command POST's body, in order
         self.close_on_poll = False  # each status poll runs the hub past the confirm window (sweep)
         self.answers = []  # (method, path tail, status, body) of each command call, for failure messages
         # ``hold(body)`` True keeps that command POST unanswered (a slow hub) in ``held`` until ``release()``.
@@ -109,6 +113,7 @@ class TonightPageTests(ConnectorCase):
                     return None
                 if body:
                     self.posts.append(body.get("control"))
+                    self.bodies.append(body)
                 r = self.client.generic("POST", full, req.post_data_buffer or b"",
                                         content_type=req.headers.get("content-type", "application/json"))
             else:
@@ -568,7 +573,7 @@ class TonightPageTests(ConnectorCase):
         return page.evaluate(TOAST), page.evaluate("() => document.getElementById('gs-toast').className")
 
     def test_a_partial_undo_says_not_sent_never_the_house_is_back(self):
-        text, cls = self._undo_with_tub({"state": "refused", "reason": "busy", "final": True})
+        text, cls = self._undo_with_tub({"state": "failed", "reason": "busy", "final": True})
         self.assertNotIn("back to", text)
         self.assertTrue(text.endswith("Not sentTry again."), text)  # head, then its second line
         self.assertEqual(cls, "g-toast err")
@@ -584,7 +589,7 @@ class TonightPageTests(ConnectorCase):
     # -- UX r3: a saved design says so after the failure word, as "Your design is saved." ------------
 
     def test_a_failed_undo_of_a_saved_design_says_your_design_is_saved_after_not_sent(self):
-        text, cls = self._undo_with_tub({"state": "refused", "reason": "busy", "final": True}, edit=True)
+        text, cls = self._undo_with_tub({"state": "failed", "reason": "busy", "final": True}, edit=True)
         self.assertTrue(text.endswith("Not sentYour design is saved. Try again."), text)
         self.assertNotIn("was saved", text)
         self.assertEqual(cls, "g-toast err")
@@ -602,6 +607,182 @@ class TonightPageTests(ConnectorCase):
         text, cls = self._undo_with_tub({})
         self.assertIn("The house is back to", text)
         self.assertEqual(cls, "g-toast")
+
+    def test_back_sent_on_one_light_and_refused_on_the_other_puts_back_only_the_sent_one(self):
+        """Reviewer r1 (b6): a mixed Back, House "Sent" (the hub's final dispatched) and Hot Tub refused
+        (the connector kept no undo for it). Only the Hot Tub goes back to the try; the House keeps its undo
+        result. Checked when the answer renders (before the next reading) and after a reading."""
+        from gemstone.connector import write
+        house = self.keys["house"]
+
+        def rewrite(j):
+            rec = self.hub.commands.get(j["command_id"]) or {}
+            if rec.get("key") == house and rec.get("control") == "gemstone_undo":
+                return self.sent_final(j)
+            return j
+
+        page = self.open(390, 844, at=EVENING)
+        page.evaluate("() => { location.hash = '#create'; }")
+        page.wait_for_selector("#c-show", state="visible")
+        before = self.fake.states["house"]["pattern"]["name"]
+        page.click("#c-show")
+        page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
+        page.wait_for_timeout(1500)
+        tried = self.fake.states["tub"]["pattern"]["name"]
+        self.assertNotEqual(tried, before)
+        for k in [k for k in write._undo if k[0] == "tub"]:
+            del write._undo[k]
+        self.rewrite = rewrite
+        page.evaluate("() => { document.getElementById('gs-toast').hidden = true; }")
+        page.click("#c-revert")
+        self.pump_until(page, lambda: self.posts.count("gemstone_undo") == 2)
+        self.wait(page, "() => !document.getElementById('gs-toast').hidden")
+        # Lead/UX (b6): only refusals failed, so a refusal naming the refused light, grey, no Try again.
+        t = page.evaluate("() => { const t = document.getElementById('gs-toast');"
+                          " return { cls: t.className, text: document.getElementById('gs-toast-text').textContent,"
+                          " act: document.getElementById('gs-toast-act').hidden }; }")
+        self.assertEqual(t["text"], "Hot Tub not put backYour design is still on Hot Tub.", t)
+        self.assertEqual(t["cls"], "g-toast sent", t)
+        self.assertTrue(t["act"], "no Try again button")
+        self.shot(page, "undo-mixed")
+        page.evaluate("() => { location.hash = '#tonight'; }")
+        page.wait_for_selector("#t-sub", state="visible")
+
+        def sub():
+            return page.inner_text("#t-sub")
+        self.assertIn(before + " on House", sub())
+        self.assertIn(tried + " on Hot Tub", sub())
+        self._rerender(page)
+        self.assertIn(before + " on House", sub())
+        self.assertIn(tried + " on Hot Tub", sub())
+
+    # -- UX (b6): the schedule card said "Off for the night" under LIVE lights that were on ---------------
+
+    def test_after_the_off_time_the_schedule_card_never_says_off_while_a_light_is_on(self):
+        """After Autopilot's off time (9 PM here) with a light on (turned on by hand, or an off that didn't
+        take), the card says the lights are on; with every light off it still says "Off for the night"."""
+        from gemstone.connector import reads
+        real = reads.schedule  # the test site has no sunset: tonight's on time is 4:15 PM
+        self.enterContext(mock.patch.object(reads, "schedule", lambda *a, **k: dict(real(*a, **k), on_at="16:15")))
+        late = EVENING.replace(hour=22, minute=0)
+        early = EVENING.replace(hour=14, minute=0)
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                page = self.open(w, h, at=late)
+                page.wait_for_selector("#t-sched-b", state="visible")
+                self.assertIn("9", page.inner_text("#t-sched"))  # the off time is 9 PM: the card is past it
+                self.assertEqual(page.inner_text("#t-sched-b"), "On now \u00b7 Schedule is done for tonight")
+                self.shot(page, "sched-lit-done")
+                page = self.open(w, h, at=early)  # before the on time, with the lights on
+                page.wait_for_selector("#t-sched-b", state="visible")
+                self.assertEqual(page.inner_text("#t-sched-b"), "On now \u00b7 Schedule starts at 4:15 PM")
+                self.shot(page, "sched-lit-starts")
+        for cid in ("house", "tub"):
+            self.fake.states[cid]["onState"] = False
+        cloud.forget()
+        with cloud.operation():
+            worker.sync_once()  # the connector reads the lights off
+        page = self.open(at=late)
+        page.wait_for_selector("#t-sched-b", state="visible")
+        self.assertEqual(page.inner_text("#t-sched-b"), "Off for the night")
+        page = self.open(at=early)
+        page.wait_for_selector("#t-sched-b", state="visible")
+        self.assertEqual(page.inner_text("#t-sched-b"), "Comes on at 4:15 PM")
+
+    # -- live MI 12-11 (0.3.0b5): Back after "Show on house" was refused invalid_value ---------------------
+
+    def _show_then_back(self, w, h, refuse, at=None):
+        """Create, Show on house on the House, then ↺ Back. ``refuse``: the connector has nothing to undo by
+        then (its undo store is empty, as after a restart), so it refuses the undo ``invalid_value``: the
+        hub's answer the page gets is ``{"state": "refused", "reason": "invalid_value", "final": true,
+        "text": {"icon": "info", "words": "Not changed: that value isn't allowed", "tone": "neutral"}}``,
+        the one MI answered 0.3.0b5's undo with. Returns (page, name before, name of the try)."""
+        from gemstone.connector import write
+        page = self.open(w, h, at=at)
+        page.evaluate("() => { location.hash = '#create'; }")
+        page.wait_for_selector("#c-show", state="visible")
+        before = page.inner_text("#c-house-name")
+        page.click("#c-show")
+        page.wait_for_function("() => document.getElementById('c-hero').classList.contains('c-try')")
+        page.wait_for_timeout(1500)
+        tried = self.fake.states["house"]["pattern"]["name"]
+        self.assertNotEqual(tried, before)
+        if refuse:
+            write._undo.clear()
+        page.evaluate("() => { document.getElementById('gs-toast').hidden = true; }")
+        page.click("#c-revert")
+        self.pump_until(page, lambda: "gemstone_undo" in self.posts)
+        if refuse:
+            # The refusal rendered (its toast): checked before the page's next reading (2 s on) could paper
+            # over what the answer itself left on screen.
+            self.wait(page, "() => !document.getElementById('gs-toast').hidden")
+        else:
+            page.wait_for_timeout(2500)  # Back answered ok (it says nothing: the house is just back)
+        # The page undid each light by the hub's command id of its start (never its own correlation id).
+        starts = [b for b in self.bodies if self.is_start(b)]
+        undos = [b for b in self.bodies if b.get("control") == "gemstone_undo"]
+        self.assertTrue(starts and undos, self.bodies)
+        for u in undos:
+            of = (u.get("value") or {}).get("of")
+            self.assertNotEqual(of, u.get("correlation_id"))
+            self.assertEqual((self.hub.commands.get(of) or {}).get("control"), "gemstone_preview", u)
+        return page, before, tried
+
+    def test_a_refused_undo_keeps_the_try_on_house_and_says_so_as_a_refusal(self):
+        """Live MI 12-11 (0.3.0b5): Back was refused, and the page then said "On house: Eric" (the state before
+        the try) while the light still played the try, in a red "Not sent / Try again." toast. A refused
+        undo changed nothing: "On house" and Now playing stay on the try; the toast is the hub's refusal,
+        neutral, with no Try again."""
+        start = json.loads(json.dumps(self.fake.states))
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                self.fake.states.clear()
+                self.fake.states.update(json.loads(json.dumps(start)))  # each width starts from Warm white
+                cloud.forget()
+                page, before, tried = self._show_then_back(w, h, refuse=True, at=EVENING)
+                self.assertEqual(self.fake.states["house"]["pattern"]["name"], tried)  # nothing was undone
+                self.wait(page, "() => !document.getElementById('gs-toast').hidden")
+                t = page.evaluate("() => { const t = document.getElementById('gs-toast');"
+                                  " return { cls: t.className, text: document.getElementById('gs-toast-text').textContent,"
+                                  " act: document.getElementById('gs-toast-act').hidden }; }")
+                self.assertEqual(t["cls"], "g-toast sent", t)
+                # UX: its own head, grey for everyone; the hub's words ("Not changed: …") go to the log only.
+                self.assertEqual(t["text"], "Lights not put backYour design is still on the lights.", t)
+                self.assertNotIn("Try again", t["text"])
+                self.assertNotIn("Not sent", t["text"])
+                self.assertTrue(t["act"], "no Try again button: trying again can't help")
+                self.assertEqual(page.inner_text("#c-house-name"), tried)
+                self.shot(page, "undo-refused")
+                page.evaluate("() => { location.hash = '#tonight'; }")
+                page.wait_for_selector("#t-name", state="visible")
+                # Now playing: the try, still on the House. The big line names it when every lit light plays
+                # it; otherwise it says "Lights on" and the line under it names each light's pattern.
+                def now():
+                    return page.inner_text("#t-name") + " | " + page.inner_text("#t-sub")
+                self.assertTrue(page.inner_text("#t-name") == tried or tried + " on House" in now(), now())
+                self.assertNotEqual(page.inner_text("#t-name"), before)
+                self.assertNotIn(before + " on House", now())
+                self.shot(page, "undo-refused-tonight")
+                self._rerender(page)  # the next reading (the lights still play the try) never brings back before
+                self.assertNotEqual(page.inner_text("#t-name"), before)
+                self.assertNotIn(before + " on House", now())
+
+    def test_back_after_show_on_house_undoes_it_by_the_hub_command_id(self):
+        """Negative control: the same Back, the connector still holding the undo: the house is back."""
+        start = json.loads(json.dumps(self.fake.states))
+        for w, h in ((1920, 1080), (390, 844)):
+            with self.subTest(width=w):
+                self.fake.states.clear()
+                self.fake.states.update(json.loads(json.dumps(start)))
+                cloud.forget()
+                page, before, tried = self._show_then_back(w, h, refuse=False, at=EVENING)
+                self.assertEqual(self.fake.states["house"]["pattern"]["name"], start["house"]["pattern"]["name"])
+                text = page.evaluate(TOAST) or ""
+                self.assertNotIn("Not", text)
+                self.assertEqual(page.inner_text("#c-house-name"), before)
+                self.shot(page, "undo-back")
+                self._rerender(page)
+                self.assertEqual(page.inner_text("#c-house-name"), before)
 
     # -- r3 HIGH: leaving Create before the preview answers claims nothing until a restore does -------
 

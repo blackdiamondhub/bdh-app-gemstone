@@ -1503,7 +1503,7 @@ class LightsSwitchTests(SimpleTestCase):
         for gone in ("c-live", "gs-toast-undo"):
             self.assertNotIn(gone, self.html)
         self.assertEqual(self.js.count("'gemstone_undo'"), 1)
-        self.assertIn("{ of: t.undo }", self.js)
+        self.assertIn("'gemstone_undo', (cid) => ({ of: of[cid] })", self.js)  # by each light's hub command id
         self.assertIsNone(re.search(r"\bC\.live\b", self.js))
 
     def test_taps_go_through_the_switch(self):
